@@ -698,13 +698,15 @@ A SOCKS5 refusal rejects with `ERR_ULTRATON_PROXY` and the reason (`connection r
 import kerberos from 'kerberos'; // your dependency, not UltraTon's
 
 const proxyHost = 'proxy.corp';
+// The proxy's service name: Windows (SSPI) writes it HTTP/host, Linux and macOS (GSSAPI) HTTP@host.
+const service = process.platform === 'win32' ? `HTTP/${proxyHost}` : `HTTP@${proxyHost}`;
 const client = new UltraTonClient({
   proxy: {
     url: `http://${proxyHost}:8080`,
     // Called once per new connection to the proxy, after its 407, with the schemes it offered.
     negotiate: async ({ schemes }) => {
       if (!schemes.includes('Negotiate')) return undefined; // give up: ERR_ULTRATON_PROXY_AUTH
-      const session = await kerberos.initializeClient(`HTTP/${proxyHost}`, { mechOID: kerberos.GSS_MECH_OID_SPNEGO });
+      const session = await kerberos.initializeClient(service, { mechOID: kerberos.GSS_MECH_OID_SPNEGO });
       // challenge: the proxy's base64 token, undefined on the first step. Return the next base64 token.
       return { scheme: 'Negotiate', step: challenge => session.step(challenge ?? '') };
     },
@@ -720,7 +722,13 @@ const client = new UltraTonClient({
 
 > **Warning:** With an `http:` proxy the tokens cross the network to the proxy in cleartext. An NTLM exchange seen on the way can be relayed or attacked offline; a Kerberos ticket is bound to the proxy's service name. Choose `Negotiate` when the proxy offers both, and an `https:` proxy when you can.
 
-The example was run with `kerberos` 7.1 on Windows 11, on a machine outside any domain: `initializeClient('HTTP/<host>', { mechOID: GSS_MECH_OID_SPNEGO })` and `step('')` return a first token as the logged-in user. It was **not** run against a real proxy or inside a domain, so check it against yours. Outside a domain that token is a raw NTLM message, which is what a proxy offering only `NTLM` expects; inside one, Windows may answer with Kerberos, which such a proxy rejects, and [`node-expose-sspi`](https://github.com/jlguenego/node-expose-sspi) exposes the `NTLM` provider by name. NTLM with an explicit user and password, for a machine outside the domain, is your function's to make too.
+**What was checked, and what was not.** [`compat/proxy-sign-in`](compat/proxy-sign-in/README.md) runs this, with `kerberos` 7.1, on both engines:
+
+- **Linux, in Docker:** against Squid 6.13 with a real Kerberos KDC (`Negotiate`), Squid's log showing the user who signed in; the NTLM exchange through Squid; and a Squid that closes after its first 407.
+- **Windows 11, outside a domain:** against a proxy that hands every token to Windows itself to check, which reports the logged-in user as the one who signed in, for `Negotiate` (the example above) and for `NTLM`.
+- **Not checked:** a Windows machine inside a domain (a Kerberos ticket from a domain controller), and any proxy other than Squid. Try it against yours.
+
+**A proxy that offers only `NTLM`** needs raw NTLM messages. The `kerberos` package asks Windows for `Negotiate`, whose token such a proxy may not be able to answer; ask Windows for its NTLM provider by name instead, as the hook in [`compat/proxy-sign-in/windows/check.mjs`](compat/proxy-sign-in/windows/check.mjs) does with [`node-expose-sspi`](https://github.com/jlguenego/node-expose-sspi). NTLM with an explicit user and password, for a machine outside the domain, is your function's to make too.
 
 ### Protect the client you already use
 

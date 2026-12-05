@@ -1,0 +1,11 @@
+{
+  "name": "ultraton-proxy-sign-in-windows",
+  "private": true,
+  "type": "module",
+  "description": "Windows-only check of proxy.negotiate with real SSPI tokens. Not part of the published package.",
+  "scripts": { "check": "node check.mjs" },
+  "devDependencies": {
+    "kerberos": "7.1.0",
+    "node-expose-sspi": "0.1.60"
+  }
+}

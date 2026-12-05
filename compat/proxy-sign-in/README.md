@@ -73,7 +73,7 @@ Node 24.23.0. Every full run printed `23 passed, 0 failed` and exited 0 (four in
   `HTTP/proxy.ultraton.test` on the local host, and fails inside the hook with
   `Server HTTP\/proxy.ultraton.test/client@ULTRATON.TEST not found in Kerberos database`, which UltraTon reports as
   `ERR_ULTRATON_PROXY_AUTH (hook failed)` with that GSS error as `cause`. With `HTTP@${proxyHost}` it signs in. The
-  `HTTP/host` form is the principal (and SSPI) spelling; it was not run on Windows here.
+  `HTTP/host` form is the Windows (SSPI) spelling: see "On Windows" below.
 - **Nothing else.** `initializeClient(..., { mechOID: GSS_MECH_OID_SPNEGO })` and `step(challenge ?? '')` work as
   written: `step('')` resolves to a base64 string (an SPNEGO token, `YII...`, about 1 KB), and Squid 6.13 answers it with
   `200 Connection established` with no `Proxy-Authenticate` header (no mutual-authentication token), so `step()` is called
@@ -97,18 +97,47 @@ The client prints `INFO` lines with raw CONNECTs sent outside UltraTon, to show 
 - The first request through a signing-in proxy completes in about 10 ms on this Docker
   network, sign-in included (5 to 13 ms in the runs above).
 
+## On Windows: real SSPI tokens, checked by Windows itself
+
+The containers are Linux, so their tokens come from GSSAPI. [`windows/check.mjs`](windows/check.mjs) covers the other
+side, without Docker: on a Windows machine it starts a CONNECT proxy on loopback that hands every token it gets to
+Windows (SSPI, server side, through `node-expose-sspi`), and signs in to it through UltraTon as the logged-in user.
+A check passes only if the request gets its 200 **and Windows reports that the user who signed in is the user running
+the script**.
+
+```powershell
+cd compat\proxy-sign-in\windows; npm install; node check.mjs
+```
+
+| Check | Tokens made by | Result (Windows 11, outside any domain, Node 24) |
+|---|---|---|
+| `NTLM`, HTTP/1.1 and HTTP/2 | Windows' NTLM provider, by name, through `node-expose-sspi` 0.1.60 | PASS: 3 CONNECTs on one connection, signed in as the logged-in user |
+| `Negotiate`, HTTP/1.1 and HTTP/2 | the README's hook as printed (`kerberos` 7.1.0, `HTTP/<host>`, SPNEGO) | PASS: 3 CONNECTs on one connection (a Negotiate exchange of two steps), signed in as the logged-in user |
+
+Two things it showed:
+
+- **An `NTLM`-only proxy needs the NTLM provider by name.** The `kerberos` package asks Windows for `Negotiate`, and
+  the token Windows gives may be an SPNEGO one (`YI...`) that such a proxy cannot answer; the NTLM hook of
+  `windows/check.mjs` (`AcquireCredentialsHandle({ packageName: 'NTLM' })`) is the one to copy.
+- **Squid's `ntlm_fake_auth` cannot be used from Windows.** Windows rejects its type 2 challenge ("the token supplied
+  to the function is invalid"), with or without UltraTon in between: the helper's challenge is not a well-formed one.
+  That is why the Windows check brings its own proxy instead of using the `ntlm-proxy` container.
+
+Outside a domain Windows falls back to NTLM inside `Negotiate`, so this is not a Kerberos ticket from a domain
+controller: that needs a machine joined to a domain.
+
 ## What this does not prove
 
-- **Windows SSPI.** Everything here is Linux GSSAPI. The README's Windows form (`HTTP/host`, SSPI, the logged-in Windows
-  user, a domain controller) is not run.
-- **Real NTLM password checking.** `ntlm_fake_auth` accepts any user and any response: check 5 proves the protocol
+- **Kerberos from a Windows machine in a domain.** The Linux checks use real Kerberos; the Windows check runs outside a
+  domain, where `Negotiate` carries NTLM.
+- **Real NTLM password checking in Squid.** `ntlm_fake_auth` accepts any user and any response: check 5 proves the protocol
   through a real Squid (three legs on one connection), not that a wrong password is refused. That would need a Samba AD
   domain controller and `ntlm_auth`, which this harness does not have.
 - **Any proxy other than Squid** (Blue Coat / Symantec, Zscaler, Forcepoint, McAfee Web Gateway, Microsoft's TMG...).
   Their 407s may differ (chunked bodies, a challenge without `Content-Length`, a mutual-auth token on the 200).
 - **An `https:` proxy.** Every proxy here is `http:`; the tokens cross the private network in cleartext.
-- **The silent close after a first 407**, a 407 with a chunked body, and a Negotiate exchange of two legs (Squid's
-  Kerberos accepts in one). These are covered by the repository's own tests with a scripted proxy only.
+- **The silent close after a first 407** and a 407 with a chunked body. These are covered by the repository's own
+  tests with a scripted proxy only.
 - **Expired tickets and clock skew**, and a KDC that is slow or unreachable (the 10 s deadline).
 
 ## Files
@@ -121,6 +150,7 @@ proxy/               Squid image; negotiate.conf, ntlm.conf, closing.conf and th
 target/              the HTTPS target and its CA
 client/              checks.mjs, its package.json and lockfile (kerberos, httpntlm), the image
 run.sh, run.ps1      build, run, clean up; exit code = the client's
+windows/             check.mjs and its package.json and lockfile (kerberos, node-expose-sspi): Windows only, no Docker
 ```
 
 Everything in this folder is checked out with LF line endings (`.gitattributes`); the Dockerfiles also strip CRs, so a
