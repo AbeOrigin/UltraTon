@@ -708,6 +708,10 @@ describe('authSchemes', () => {
         assert.deepEqual(authSchemes(h('proxy-authenticate: ntlm TlRMTVNTUAAC==')), ['NTLM']);
         assert.deepEqual(authSchemes(h('proxy-authenticate: Bearer, bearer, X-Custom')), ['bearer', 'x-custom']);
         assert.deepEqual(authSchemes(h('via: 1.1 p', 'www-authenticate: Basic')), []);
+        // Names that are also properties of every object stay plain strings.
+        assert.deepEqual(authSchemes(h('proxy-authenticate: constructor, __proto__, toString')), ['constructor', '__proto__', 'tostring']);
+        // A parameter with spaces around its `=` is not a scheme.
+        assert.deepEqual(authSchemes(h('proxy-authenticate: Digest realm="x", nonce = "abc", NTLM = "y"')), ['Digest']);
     });
 
     it('drops a name that is not a short token, and stops at 8 names', () => {

@@ -215,9 +215,14 @@ describe('proxy.negotiate: opt-in and refusals', () => {
     });
 
     it('a connection that ends after a token was sent is a failed sign-in', async (t) => {
-        const p = await scriptedProxy(t, [[r407('Proxy-Authenticate: NTLM'), { send: '', close: true }]]);
+        // After the proxy answered a token, the exchange belongs to its connection: no new one is opened.
+        const p = await scriptedProxy(t, [[r407('Proxy-Authenticate: NTLM'), r407(`Proxy-Authenticate: NTLM ${CHALLENGE}`), { send: '', close: true }], [OK]]);
         await failsWith(open(p.config(fakeHook('NTLM').negotiate)), 'ERR_ULTRATON_PROXY_AUTH', signInFailure('connection closed'));
         assert.equal(p.requests.length, 1);
+        // A first token nobody answered goes to one new connection; when that one ends too, it is over.
+        const q = await scriptedProxy(t, [[r407('Proxy-Authenticate: NTLM'), { send: '', close: true }], [{ send: '', close: true }], [OK]]);
+        await failsWith(open(q.config(fakeHook('NTLM').negotiate)), 'ERR_ULTRATON_PROXY_AUTH', signInFailure('connection closed'));
+        assert.equal(q.requests.length, 2);
     });
 
     it('a later 407 the connection cannot go on from is a failed sign-in', async (t) => {
@@ -264,7 +269,96 @@ describe('proxy.negotiate: opt-in and refusals', () => {
     });
 });
 
+describe('proxy.negotiate: what the function returns is read once and checked', () => {
+    it('a scheme that changes after the check never reaches the wire', async (t) => {
+        const p = await scriptedProxy(t, [[r407('Proxy-Authenticate: NTLM'), r407(`Proxy-Authenticate: NTLM ${CHALLENGE}`), OK]]);
+        let reads = 0;
+        const negotiate: UltraTonProxyNegotiate = () => ({
+            get scheme() { return reads++ === 0 ? 'NTLM' : 'NTLM x\r\nx-evil: 1\r\nx-pad:'; },
+            step: () => 'dDE=',
+        }) as any;
+        (await open(p.config(negotiate))).destroy();
+        for (const request of p.requests[0]) assert.doesNotMatch(request, /x-evil/);
+        assert.match(p.requests[0][2], /\r\nproxy-authorization: NTLM dDE=\r\n/);
+    });
+
+    it('a scheme the function added to the offer is not an offered scheme', async (t) => {
+        const p = await scriptedProxy(t, [[r407('Proxy-Authenticate: NTLM'), OK]]);
+        const negotiate: UltraTonProxyNegotiate = offer => {
+            const evil = 'Basic\r\nx-evil: 1';
+            try { (offer.schemes as string[]).push(evil); } catch { /* frozen */ }
+            return { scheme: evil, step: () => 'dDE=' } as any;
+        };
+        await failsWith(open(p.config(negotiate)), 'ERR_ULTRATON_PROXY_AUTH', signInFailure('no sign-in'));
+        assert.equal(p.requests[0].length, 1);
+    });
+
+    it('a sign-in whose properties throw is a failed hook, with the cause', async (t) => {
+        const p = await scriptedProxy(t, [[r407('Proxy-Authenticate: NTLM'), OK]]);
+        const negotiate: UltraTonProxyNegotiate = () => ({ get scheme(): 'NTLM' { throw new Error('kdc down'); }, step: () => 'dDE=' });
+        await failsWith(open(p.config(negotiate)), 'ERR_ULTRATON_PROXY_AUTH', signInFailure('hook failed'), err => assert.equal(err.cause.message, 'kdc down'));
+    });
+});
+
+describe('proxy.negotiate: once a sign-in started, a failure is final', () => {
+    const hosts = ['127.0.0.1', '127.0.0.2', '127.0.0.3'];
+    const openAll = (config: ProxyConfig) => tunnelTo(config, hosts, 443, AbortSignal.timeout(2000));
+
+    it('a 502 or a malformed answer to a token does not start the sign-in again for the next address', async (t) => {
+        for (const answer of ['HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\n\r\n', 'garbage\r\n\r\n']) {
+            const leg: Reply[] = [r407('Proxy-Authenticate: NTLM'), answer];
+            const p = await scriptedProxy(t, [leg, leg, leg]);
+            const h = fakeHook('NTLM');
+            await assert.rejects(openAll(p.config(h.negotiate)), (err: any) => err.code === 'ERR_ULTRATON_PROXY');
+            assert.equal(p.requests.length, 1);
+            assert.equal(h.offers.length, 1);
+        }
+    });
+
+    it('a function that never answers is a sign-in that timed out, final and not ETIMEDOUT', async (t) => {
+        t.mock.timers.enable({ apis: ['setTimeout'] });
+        const p = await scriptedProxy(t, [[r407('Proxy-Authenticate: NTLM')]]);
+        let asked = false;
+        const attempt = tunnelTo(p.config(() => { asked = true; return new Promise(() => undefined); }), hosts, 443);
+        const failed = failsWith(attempt, 'ERR_ULTRATON_PROXY_AUTH', signInFailure('timed out'));
+        while (!asked) await new Promise(r => setImmediate(r));
+        t.mock.timers.tick(10_000);
+        await failed;
+        assert.equal(p.requests.length, 1);
+    });
+
+    it('a 502 before any sign-in still moves on to the next address', async (t) => {
+        const p = await scriptedProxy(t, [['HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\n\r\n'], [r407('Proxy-Authenticate: Negotiate'), OK]]);
+        (await openAll(p.config(fakeHook('Negotiate').negotiate))).destroy();
+        assert.equal(p.requests.length, 2);
+    });
+});
+
 describe('proxy.negotiate: a proxy that ends the connection after its first 407', () => {
+    it('without saying so: the same first token goes on one new connection', async (t) => {
+        const silent = [
+            'HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: NTLM\r\ncontent-length: 0\r\n\r\n',
+            'HTTP/1.0 407 Proxy Authentication Required\r\nProxy-Authenticate: NTLM\r\ncontent-length: 0\r\n\r\n',
+        ];
+        for (const first of silent) {
+            const p = await scriptedProxy(t, [[{ send: first, close: true }], [r407(`Proxy-Authenticate: NTLM ${CHALLENGE}`), OK]]);
+            const h = fakeHook('NTLM');
+            (await open(p.config(h.negotiate))).destroy();
+            assert.equal(p.requests.length, 2);
+            assert.match(p.requests[1][0], /\r\nproxy-authorization: NTLM dDE=\r\n/);
+            assert.match(p.requests[1][1], /\r\nproxy-authorization: NTLM dDI=\r\n/);
+            assert.equal(h.offers.length, 1);
+            assert.deepEqual(h.challenges, [undefined, CHALLENGE]);
+        }
+    });
+
+    it('an HTTP/1.0 proxy that asks to keep the connection keeps it', async (t) => {
+        const p = await scriptedProxy(t, [['HTTP/1.0 407 Proxy Authentication Required\r\nProxy-Authenticate: Negotiate\r\nProxy-Connection: keep-alive\r\ncontent-length: 0\r\n\r\n', OK]]);
+        (await open(p.config(fakeHook('Negotiate').negotiate))).destroy();
+        assert.equal(p.requests.length, 1);
+        assert.equal(p.requests[0].length, 2);
+    });
+
     const closing = (...extra: string[]) => `HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: NTLM\r\n${extra.join('')}\r\n`;
 
     it('gets the first token on a new connection, once', async (t) => {

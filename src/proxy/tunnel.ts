@@ -2,7 +2,7 @@ import net, { isIP } from 'node:net';
 import tls from 'node:tls';
 import type { Duplex } from 'node:stream';
 import { UltraTonNetworkError, toNetworkError } from '../errors.ts';
-import type { TlsMaterial, UltraTonProxyNegotiate, UltraTonProxySignIn } from '../types/request-options.types.ts';
+import type { TlsMaterial, UltraTonProxyNegotiate } from '../types/request-options.types.ts';
 import { ipv6Groups } from '../security/dns-pinner.ts';
 import { TLS_MIN_VERSION } from '../constants.ts';
 import { incompleteResponse } from '../helpers/response.ts';
@@ -67,6 +67,8 @@ interface Handshake {
     readonly greeting: string | Buffer;
     read(received: Buffer): undefined | Error | { consumed: number; write?: Buffer | Promise<Buffer | Error>; done?: true; more?: true };
     closed?(): Error | undefined;
+    /** Whether a sign-in was started: from then on no failure may start another one, for this address or the next. */
+    signingIn?(): boolean;
 }
 
 /** The status of an `HTTP/1.0` or `HTTP/1.1` status line: three digits, then a space or the end. No regex: proxy input. */
@@ -98,14 +100,15 @@ function firstWord(text: string): string {
     return end === -1 ? text : text.slice(0, end);
 }
 
-const KNOWN_SCHEMES: Readonly<Record<string, string>> = { basic: 'Basic', digest: 'Digest', ntlm: 'NTLM', negotiate: 'Negotiate' };
+// A Map, not an object: a proxy may name a scheme 'constructor'.
+const KNOWN_SCHEMES: ReadonlyMap<string, string> = new Map([['basic', 'Basic'], ['digest', 'Digest'], ['ntlm', 'NTLM'], ['negotiate', 'Negotiate']]);
 const MAX_SCHEMES = 8;
 const MAX_SCHEME_LENGTH = 32;
 
 /**
  * The sign-in schemes a proxy asked for: the scheme name of every challenge in the `proxy-authenticate` headers of
  * `headers` (a header block, without the status line), and nothing else of them. Challenges are split on commas outside
- * quoted strings; a piece whose first word has an `=` is a parameter of the challenge before it. A name must be a token
+ * quoted strings; a piece whose first word has an `=`, or is followed by one, is a parameter of the challenge before it. A name must be a token
  * of at most 32 characters; at most 8 are kept, without repeats. No regex: proxy input.
  */
 export function authSchemes(headers: string): string[] {
@@ -119,11 +122,13 @@ export function authSchemes(headers: string): string[] {
             if (c === '"' && !escaped) quoted = !quoted;
             escaped = false;
             if (c !== ',' || quoted) { piece += c; continue; }
-            const word = firstWord(piece.trim());
+            const challenge = piece.trim();
+            const word = firstWord(challenge);
             piece = '';
-            if (!isToken(word, MAX_SCHEME_LENGTH)) continue;
+            // `nonce = "x"`: a parameter written with spaces around its `=` (RFC 9110 allows them), not a scheme.
+            if (!isToken(word, MAX_SCHEME_LENGTH) || challenge.slice(word.length).trimStart().startsWith('=')) continue;
             const key = word.toLowerCase();
-            if (!found.has(key) && found.size < MAX_SCHEMES) found.set(key, KNOWN_SCHEMES[key] ?? key);
+            if (!found.has(key) && found.size < MAX_SCHEMES) found.set(key, KNOWN_SCHEMES.get(key) ?? key);
         }
     }
     return [...found.values()];
@@ -171,13 +176,14 @@ function challengeFor(headers: string, scheme: string): string | undefined {
 
 /**
  * How many body bytes follow a 407 when the connection can carry the next CONNECT: one `content-length` of digits, at
- * most 64 KiB, no `transfer-encoding`, and no `close` asked. `undefined` when it cannot.
+ * most 64 KiB, no `transfer-encoding`, and no `close` asked; an HTTP/1.0 answer (`http10`), which closes unless it
+ * says otherwise, must ask for `keep-alive`. `undefined` when it cannot.
  */
-function reusableBodyLength(headers: string): number | undefined {
+function reusableBodyLength(headers: string, http10: boolean): number | undefined {
     if (headerValues(headers, 'transfer-encoding').length > 0) return undefined;
-    for (const name of ['connection', 'proxy-connection']) {
-        if (headerValues(headers, name).some(v => v.split(',').some(option => option.trim().toLowerCase() === 'close'))) return undefined;
-    }
+    const options = ['connection', 'proxy-connection'].flatMap(name => headerValues(headers, name))
+        .flatMap(value => value.split(',')).map(option => option.trim().toLowerCase());
+    if (options.includes('close') || (http10 && !options.includes('keep-alive'))) return undefined;
     const lengths = headerValues(headers, 'content-length');
     if (lengths.length !== 1) return undefined;
     const digits = lengths[0];
@@ -186,7 +192,7 @@ function reusableBodyLength(headers: string): number | undefined {
     return length <= MAX_DISCARDED_BODY_BYTES ? length : undefined;
 }
 
-type SignInFailure = 'refused' | 'no sign-in' | 'invalid token' | 'hook failed' | 'connection closed';
+type SignInFailure = 'refused' | 'no sign-in' | 'invalid token' | 'hook failed' | 'connection closed' | 'timed out';
 
 /** A sign-in through `proxy.negotiate` that failed. Final: no other address and no retry can change it. */
 function signInFailed(reason: SignInFailure, extra: { cause?: unknown; schemes?: readonly string[] } = {}): UltraTonNetworkError {
@@ -196,13 +202,20 @@ function signInFailed(reason: SignInFailure, extra: { cause?: unknown; schemes?:
 }
 
 /**
- * Failures of a first 407 that the connection could not go on from (the proxy closes, or its body has no length): the
- * sign-in chosen, not stepped yet, for tunnelTo to carry to one new connection.
+ * A sign-in as UltraTon keeps it: the scheme read once from what the caller's function returned and checked against
+ * the schemes offered (it goes on the wire), and that object's `step`.
  */
-const resumable = new WeakMap<Error, UltraTonProxySignIn>();
+interface Session { readonly scheme: SignInScheme; step(challenge: string | undefined): unknown }
+
+/**
+ * Failures of a first leg that the connection could not go on from (the proxy closes after its first 407, said or
+ * not, or that 407's body has no length): the sign-in chosen, for tunnelTo to carry to one new connection, and its
+ * first token when it was already made (the proxy never answered it, and it is not bound to a connection).
+ */
+const resumable = new WeakMap<Error, { readonly signIn: Session; readonly token?: string }>();
 
 /** A sign-in carried to a new connection: its first token goes on the first CONNECT. */
-interface ResumedSignIn { readonly signIn: UltraTonProxySignIn; readonly token: string }
+interface ResumedSignIn { readonly signIn: Session; readonly token: string }
 
 /**
  * HTTP CONNECT: one request, one response whose status says whether the tunnel is up. With `proxy.negotiate`, a 407
@@ -217,11 +230,15 @@ function connectHandshake(proxy: ProxyConfig, host: string, port: number, resume
 
     let signIn = resumed?.signIn;
     let steps = resumed ? 1 : 0;
+    /** The caller's function was called for this connection, or for the one before it. */
+    let started = resumed !== undefined;
+    /** The first token of a sign-in begun on this connection, until the proxy answers anything. */
+    let unanswered: string | undefined;
     /** While the body of a 407 is being dropped: how much is left, and what to send once it is gone. */
     let dropping: { left: number; then: () => Promise<Buffer | Error> } | undefined;
 
     /** The next CONNECT, with the token `step()` makes of `challenge`. Never rejects. */
-    const nextRequest = async (session: UltraTonProxySignIn, challenge: string | undefined): Promise<Buffer | Error> => {
+    const nextRequest = async (session: Session, challenge: string | undefined): Promise<Buffer | Error> => {
         steps++;
         let token: unknown;
         try {
@@ -230,24 +247,31 @@ function connectHandshake(proxy: ProxyConfig, host: string, port: number, resume
             return signInFailed('hook failed', { cause });
         }
         if (!isBase64Token(token)) return signInFailed('invalid token');
+        if (challenge === undefined && !resumed) unanswered = token;
         return Buffer.from(request(`${session.scheme} ${token}`), 'latin1');
     };
 
     /** Asks the caller's function for a sign-in among `offered`. `reusable`: this connection can carry it. Never rejects. */
     const begin = async (offered: readonly SignInScheme[], reusable: boolean): Promise<Buffer | Error> => {
-        let chosen: UltraTonProxySignIn | undefined;
+        started = true;
+        let chosen: unknown;
+        let scheme: unknown;
+        let step: unknown;
         try {
-            chosen = await proxy.negotiate!({ schemes: offered });
+            // A copy: the check below is against `offered`, which the caller's function cannot reach.
+            chosen = await proxy.negotiate!({ schemes: Object.freeze([...offered]) });
+            if (typeof chosen === 'object' && chosen !== null) ({ scheme, step } = chosen as { scheme?: unknown; step?: unknown });
         } catch (cause: unknown) {
             return signInFailed('hook failed', { cause });
         }
-        if (typeof chosen !== 'object' || chosen === null || typeof chosen.step !== 'function' || !offered.includes(chosen.scheme)) {
-            return signInFailed('no sign-in');
-        }
-        signIn = chosen;
-        if (reusable) return nextRequest(chosen, undefined);
+        // Read once, above: the scheme written on every CONNECT is `offered`'s own string, never the object's property.
+        const picked = offered.find(s => s === scheme);
+        if (picked === undefined || typeof step !== 'function') return signInFailed('no sign-in');
+        const session: Session = { scheme: picked, step: challenge => Reflect.apply(step, chosen, [challenge]) };
+        signIn = session;
+        if (reusable) return nextRequest(session, undefined);
         const err = signInFailed('connection closed');
-        resumable.set(err, chosen);
+        resumable.set(err, { signIn: session });
         return err;
     };
 
@@ -255,6 +279,7 @@ function connectHandshake(proxy: ProxyConfig, host: string, port: number, resume
         greeting: request(resumed ? `${resumed.signIn.scheme} ${resumed.token}`
             : proxy.auth === undefined ? undefined : `Basic ${Buffer.from(proxy.auth).toString('base64')}`),
         read(received) {
+            if (received.length > 0) unanswered = undefined;
             if (dropping) {
                 const dropped = Math.min(dropping.left, received.length);
                 dropping.left -= dropped;
@@ -269,13 +294,14 @@ function connectHandshake(proxy: ProxyConfig, host: string, port: number, resume
             if (end === -1) return undefined;
             // "HTTP/1.1 200 Connection established": only the status code is read, never echoed.
             const lineEnd = received.indexOf('\r\n');
-            const status = statusOf(received.subarray(0, lineEnd).toString('latin1'));
+            const line = received.subarray(0, lineEnd).toString('latin1');
+            const status = statusOf(line);
             if (status === undefined) return malformedResponse();
             if (status >= 200 && status <= 299) return { consumed: end + 4, done: true };
             const headers = received.subarray(lineEnd + 2, end).toString('latin1');
             if (status !== 407 || proxy.negotiate === undefined) return proxyError(status, headers);
 
-            const length = reusableBodyLength(headers);
+            const length = reusableBodyLength(headers, line.startsWith('HTTP/1.0'));
             if (signIn === undefined) {
                 const offered = authSchemes(headers).filter((s): s is SignInScheme => (SIGN_IN_SCHEMES as readonly string[]).includes(s));
                 // Nothing this client may answer: the plain refusal, and the caller's function is never called.
@@ -292,7 +318,14 @@ function connectHandshake(proxy: ProxyConfig, host: string, port: number, resume
             }
             return { consumed: end + 4, more: true };
         },
-        closed: () => signIn === undefined ? undefined : signInFailed('connection closed'),
+        closed() {
+            if (signIn === undefined) return undefined;
+            const err = signInFailed('connection closed');
+            // The proxy ended the connection after its first 407 without saying so, and never answered the first token.
+            if (unanswered !== undefined) resumable.set(err, { signIn, token: unanswered });
+            return err;
+        },
+        signingIn: () => started,
     };
 }
 
@@ -431,6 +464,8 @@ function openTunnel(proxy: ProxyConfig, host: string, port: number, signal: Abor
         let endedWhileWaiting = false;
         const finish = (err: unknown) => {
             finished = true;
+            // A sign-in is never started twice: whatever ended this one (a 502, a malformed answer) is final too.
+            if (err instanceof Error && handshake.signingIn?.() && !resumable.has(err)) finalRefusals.add(err);
             socket.off('data', onData);
             socket.off('error', onError);
             socket.off('close', onClose);
@@ -457,6 +492,7 @@ function openTunnel(proxy: ProxyConfig, host: string, port: number, signal: Abor
         };
         const onAbort = () => finish(signal!.reason);
         const onTimeout = () => {
+            if (handshake.signingIn?.()) return finish(signInFailed('timed out'));
             const err = new UltraTonNetworkError('UltraTon: Connection failed (ETIMEDOUT).', { code: 'ETIMEDOUT' });
             // The proxy itself never answered the connect (blackholed): no other address will do better.
             if (!reached) finalRefusals.add(err);
@@ -513,11 +549,12 @@ function openTunnel(proxy: ProxyConfig, host: string, port: number, signal: Abor
  * The first token of a sign-in carried to a new connection, within the handshake deadline and the caller's signal.
  * @throws {UltraTonNetworkError} `ERR_ULTRATON_PROXY_AUTH` when `step()` throws or gives no valid token.
  */
-async function firstToken(signIn: UltraTonProxySignIn, signal: AbortSignal | undefined): Promise<string> {
+async function firstToken(signIn: Session, signal: AbortSignal | undefined): Promise<string> {
+    signal?.throwIfAborted();
     const deadline = AbortSignal.any([AbortSignal.timeout(PROXY_HANDSHAKE_TIMEOUT_MS), ...(signal ? [signal] : [])]);
     let onAbort!: () => void;
     const aborted = new Promise<never>((_, reject) => {
-        onAbort = () => reject(signal?.aborted ? signal.reason : signInFailed('hook failed'));
+        onAbort = () => reject(signal?.aborted ? signal.reason : signInFailed('timed out'));
         deadline.addEventListener('abort', onAbort, { once: true });
     });
     let token: unknown;
@@ -545,11 +582,12 @@ export async function tunnelTo(proxy: ProxyConfig, hosts: readonly string[], por
             try {
                 return await openTunnel(proxy, host, port, signal);
             } catch (err: unknown) {
-                const signIn = err instanceof Error ? resumable.get(err) : undefined;
-                if (signIn === undefined) throw err;
-                // The proxy ended the connection after its first 407 (many do): once, the sign-in starts over on a new
-                // one, its first token on the first CONNECT. A resumed handshake never asks to be resumed again.
-                return await openTunnel(proxy, host, port, signal, { signIn, token: await firstToken(signIn, signal) });
+                const resume = err instanceof Error ? resumable.get(err) : undefined;
+                if (resume === undefined) throw err;
+                // The proxy ended the connection after its first 407 (many do): once, the sign-in goes on on a new one,
+                // its first token on the first CONNECT. A resumed handshake never asks to be resumed again.
+                const token = resume.token ?? await firstToken(resume.signIn, signal);
+                return await openTunnel(proxy, host, port, signal, { signIn: resume.signIn, token });
             }
         } catch (err: unknown) {
             if (signal?.aborted || (err instanceof Error && finalRefusals.has(err)) || err instanceof TypeError) throw err;
