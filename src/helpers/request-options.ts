@@ -801,7 +801,7 @@ function tlsOptions(value: unknown): TlsOptions {
 const PROXY_OPTION_KEYS = ['url', 'auth', 'ca', 'resolve', 'negotiate'];
 
 /**
- * `proxy` of the client: a URL string or { url, auth, ca, resolve }. The URL is operator configuration, so its host is
+ * `proxy` of the client: a URL string or { url, auth, ca, resolve, negotiate }. The URL is operator configuration, so its host is
  * not held to `permitReservedIps` (a proxy is usually internal), but it must be a bare http(s) origin: credentials go
  * in `auth`, never in a URL that ends up in logs.
  * @throws {TypeError} On any other type, an unknown field, a URL that is not a bare http(s) origin, or a field of the wrong type.

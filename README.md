@@ -138,7 +138,7 @@ How they compare, with each library's defaults (UltraTon 2.x, Node 24's `fetch`,
 | `allowPlainHttp` | `boolean` | Plain `http:` to any host, not only loopback: for an internal service without TLS (`http://api.staging.internal`). Every address is still judged by `permitReservedIps`, an https→http redirect is still refused, and nothing is encrypted. Cannot be combined with `proxy`. Default `false`. |
 | `tls` | `{ ca?, cert?, key? }` | PEM strings or Buffers: a private CA (or a dev server's self-signed certificate, see [Recipes](#recipes)), or a client certificate for mTLS. `ca` replaces the system roots. |
 | `userAgent` | `string` | Default `ultraton/<version>`. |
-| `proxy` | `string` or `{ url, auth, ca, resolve }` | Outbound HTTP CONNECT or SOCKS5 proxy for `https:` targets, tunnelled to the validated IP (see [Proxy](#proxy)). |
+| `proxy` | `string` or `{ url, auth, ca, resolve, negotiate }` | Outbound HTTP CONNECT or SOCKS5 proxy for `https:` targets, tunnelled to the validated IP (see [Proxy](#proxy)). |
 | `headers` | plain object, or `(ctx) => headers` | Sent with every request; a request header with the same name (any case) wins. A function is called once per call (not per retry or redirect hop) with `{ method, url }`, for values that change per request: `headers: () => ({ traceparent: currentTraceparent() })`. What it returns is validated as static headers are, and it can only set headers. |
 | `maxConcurrency` | integer from 1 | At most this many calls in flight at once per origin; the rest wait in order, and the wait counts against `timeoutMs`. Unset: no limit. See [Limits and things to know](#limits-and-things-to-know). |
 | `timeoutMs`, `socketTimeoutMs`, `maxBodySize`, `maxRequestBodySize`, `maxRedirects`, `redirectHopHeaders`, `permitReservedIps`, `retry`, `timings` | | Defaults for every request. A request that sets the same option wins; `retry` is merged key by key. |
@@ -671,7 +671,7 @@ const client = new UltraTonClient({
 - **Pinning through the proxy.** UltraTon resolves the name and validates every address, then sends `CONNECT <ip>:<port>`: the proxy gets an IP, never a name it could resolve to something else. TLS runs to the target through the tunnel, and its certificate is checked against the hostname as on a direct connection. If the proxy cannot reach one address, the next validated one is tried.
 - **Credentials** in `auth` go on the CONNECT only, as `proxy-authorization`, and never reach a target. Credentials in the URL are rejected.
 - **An `https:` proxy** (TLS to the proxy itself) is checked against the system CAs, or against `proxy.ca`. The `tls.ca` you set for targets is never trusted for the proxy, and `proxy.ca` is never trusted for targets.
-- **Refusals** (407, 403, 502, …) reject with `UltraTonNetworkError` and code `ERR_ULTRATON_PROXY`. The message carries the status and never the proxy address. `retry` does not retry them; a connection to the proxy that drops (`ECONNRESET`, `ETIMEDOUT`) is retried like any other. A proxy that cannot be reached at all fails at once instead of being tried for every address.
+- **Refusals** (407, 403, 502, …) reject with `UltraTonNetworkError` and code `ERR_ULTRATON_PROXY`. The message carries the status and never the proxy address; on a 407, `error.proxyAuthSchemes` lists the sign-in schemes the proxy asked for. `retry` does not retry them; a connection to the proxy that drops (`ECONNRESET`, `ETIMEDOUT`) is retried like any other. A proxy that cannot be reached at all fails at once instead of being tried for every address.
 - **Plain `http:` targets** (loopback only) never use the proxy, which is why `allowPlainHttp` cannot be combined with `proxy`. Proxies are never read from `HTTP_PROXY`/`HTTPS_PROXY`. For internal hosts that must not go through the proxy, use a second client without it.
 
 **Proxies that filter by hostname.** Squid ACLs or Smokescreen allowlists reject a CONNECT by IP. `resolve: 'proxy'` sends the name instead:
@@ -691,6 +691,36 @@ new UltraTonClient({ proxy: { url: 'socks5://bastion.corp:1080', auth: 'svc:s3cr
 A SOCKS5 refusal rejects with `ERR_ULTRATON_PROXY` and the reason (`connection refused`, `host unreachable`, `authentication failed`, …). These are final: a refused login, no acceptable authentication method, the proxy's ruleset and "command not supported". Any other reply (unreachable, refused, general failure, …) moves on to the next validated address. SOCKS4, `BIND` and `UDP ASSOCIATE` are not supported.
 
 > **Warning:** SOCKS5 has no encryption of its own: the username and password in `auth` cross the network to the proxy in cleartext. The request itself is safe (TLS runs end to end through the tunnel), but only use SOCKS5 credentials over a network you trust, or reach the proxy through an SSH tunnel.
+
+**Signing in as the logged-in user (NTLM, Negotiate).** Many corporate proxies take no password: they answer the CONNECT with `407` and ask for `NTLM` or `Negotiate` (Kerberos), a sign-in with the identity of whoever is logged in to the computer. Only the operating system can make those tokens (SSPI on Windows, GSSAPI elsewhere), and Node cannot call it without a native addon, so UltraTon, which has no dependencies, does not make them. `proxy.negotiate` is a function of yours that does; UltraTon runs the exchange with the proxy:
+
+```ts
+import kerberos from 'kerberos'; // your dependency, not UltraTon's
+
+const proxyHost = 'proxy.corp';
+const client = new UltraTonClient({
+  proxy: {
+    url: `http://${proxyHost}:8080`,
+    // Called once per new connection to the proxy, after its 407, with the schemes it offered.
+    negotiate: async ({ schemes }) => {
+      if (!schemes.includes('Negotiate')) return undefined; // give up: ERR_ULTRATON_PROXY_AUTH
+      const session = await kerberos.initializeClient(`HTTP/${proxyHost}`, { mechOID: kerberos.GSS_MECH_OID_SPNEGO });
+      // challenge: the proxy's base64 token, undefined on the first step. Return the next base64 token.
+      return { scheme: 'Negotiate', step: challenge => session.step(challenge ?? '') };
+    },
+  },
+});
+```
+
+- **Opt-in.** Without `negotiate`, a 407 is a refusal and no challenge is ever answered. With it, the function is called only when the proxy offers `NTLM` or `Negotiate`, and it gets the schemes offered and each challenge token: never the target, the proxy's address or a header.
+- **Only to the proxy, only on the CONNECT.** The tokens go to `proxy.url` and nowhere else, and everything above still holds: the target validated and pinned first, TLS to the target checked end to end. Not accepted with a SOCKS5 proxy, or together with `auth`.
+- **Bounded.** What your function returns is checked before it is sent (a scheme the proxy offered; a base64 token of at most 65 536 characters). At most 3 steps per connection, inside the 10 s the proxy handshake has. NTLM and Negotiate sign in a *connection*, so the exchange stays on one; if the proxy ends the connection after its first 407, as some do, UltraTon opens one new connection and starts there.
+- **What it costs.** One or two more round trips to the proxy for each **new connection** (two CONNECTs for Negotiate, three for NTLM), plus the time your function takes. Kept-alive connections and an HTTP/2 session pay it once.
+- **Failures.** A sign-in that fails rejects with `ERR_ULTRATON_PROXY_AUTH`, and the reason in the message: `refused` (the proxy said no), `no sign-in` or `invalid token` (what your function returned), `hook failed` (it threw: `error.cause` holds what), `connection closed`. It is final: not retried, and no other address is tried. Any 407 also carries `error.proxyAuthSchemes`, the schemes the proxy asked for (`['Negotiate', 'NTLM', 'Basic']`), so you can tell "wrong password" from "this proxy wants a Windows sign-in".
+
+> **Warning:** With an `http:` proxy the tokens cross the network to the proxy in cleartext. An NTLM exchange seen on the way can be relayed or attacked offline; a Kerberos ticket is bound to the proxy's service name. Choose `Negotiate` when the proxy offers both, and an `https:` proxy when you can.
+
+The example was run with `kerberos` 7.1 on Windows 11, on a machine outside any domain: `initializeClient('HTTP/<host>', { mechOID: GSS_MECH_OID_SPNEGO })` and `step('')` return a first token as the logged-in user. It was **not** run against a real proxy or inside a domain, so check it against yours. Outside a domain that token is a raw NTLM message, which is what a proxy offering only `NTLM` expects; inside one, Windows may answer with Kerberos, which such a proxy rejects, and [`node-expose-sspi`](https://github.com/jlguenego/node-expose-sspi) exposes the `NTLM` provider by name. NTLM with an explicit user and password, for a machine outside the domain, is your function's to make too.
 
 ### Protect the client you already use
 

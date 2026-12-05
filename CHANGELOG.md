@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Corporate proxies that take no password: the ones that answer `407` and ask for a Windows sign-in (NTLM, or Negotiate with Kerberos). Opt-in, a new option and a new error property; no default moved.
+
+### Added
+
+- **`proxy.negotiate`: sign in to an HTTP CONNECT proxy that asks for `NTLM` or `Negotiate`**, on both engines. Only the operating system can make those tokens, and UltraTon has no dependencies, so a function you pass makes them (with the `kerberos` package, say) and UltraTon runs the exchange: the CONNECTs on one connection, the proxy's answers parsed and bounded as before, and your tokens checked before they are sent.
+  - Opt-in: a client without it never answers a challenge. The function is called once per new connection, only when the proxy offers one of the two schemes, and gets the schemes and the challenge tokens: never the target or the proxy's address.
+  - The tokens go to the configured proxy only, on the CONNECT. The target is still validated and pinned first, and TLS to it still checked end to end.
+  - At most 3 steps per connection, inside the 10 s of the proxy handshake. If the proxy ends the connection after its first 407, one new connection is opened and the sign-in starts there.
+  - A sign-in that fails rejects with the new code `ERR_ULTRATON_PROXY_AUTH` and its reason (`refused`, `no sign-in`, `invalid token`, `hook failed`, `connection closed`). It is final: not retried, no other address tried. What your function threw is in `cause`, never in the message.
+  - Not accepted with a SOCKS5 proxy, or together with `auth`. New public types `UltraTonProxyNegotiate` and `UltraTonProxySignIn`.
+- **A 407 from the proxy says which sign-in it asked for.** The error (`ERR_ULTRATON_PROXY`, its message unchanged) has `proxyAuthSchemes`, the scheme names from the proxy's `proxy-authenticate` headers (`['Negotiate', 'NTLM', 'Basic']`) and nothing else of them, so a caller can tell a wrong password from a proxy that wants a Windows sign-in.
+
 ## [2.12.0] - 2026-11-16
 
 Server-Sent Events from a POST, and from a response that may be either a JSON document or an event stream. Opt-in: a new method and options `events()` used to refuse; no default moved.
