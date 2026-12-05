@@ -167,6 +167,48 @@ describe('fuzz: proxy handshakes against a hostile proxy', () => {
         });
     });
 
+    it('CONNECT with a sign-in: a well-formed exchange opens the tunnel, nothing else does, at most 3 steps, and nothing hangs', async (t) => {
+        const proxy = await hostileProxy(t);
+        let steps = 0;
+        const config: ProxyConfig = {
+            url: new URL(`http://127.0.0.1:${proxy.port}`), kind: 'connect', resolve: 'local',
+            negotiate: () => ({ scheme: 'NTLM', step: () => { steps++; return 'dG9rZW4='; } }),
+        };
+        const OK = 'HTTP/1.1 200 Connection established\r\n\r\n';
+        const challenge = (r: Rand) => `HTTP/1.1 407 Proxy Authentication Required\r\n${r.pick(['Proxy-Authenticate', 'proxy-authenticate'])}: ${r.pick(['NTLM', 'ntlm'])} Q0hBTA==\r\n`;
+        const offer = (r: Rand) => `HTTP/1.1 407 Proxy Authentication Required\r\n${r.chance(0.5) ? 'Proxy-Authenticate: Negotiate\r\n' : ''}Proxy-Authenticate: NTLM\r\n`;
+        const body = (r: Rand) => { const n = r.int(40); return `Content-Length: ${n}\r\n\r\n${'x'.repeat(n)}`; };
+        /** One answer of a hostile script: any status, any sign-in header, any framing, maybe bytes after it. */
+        const hostile = (r: Rand) => r.pick(['HTTP/1.1 407 X\r\n', 'HTTP/1.1 200 OK\r\n', 'HTTP/1.1 403 X\r\n', 'HTTP/1.1 40', 'garbage\r\n'])
+            + r.array(0, 2, () => r.pick(['Proxy-Authenticate: NTLM\r\n', 'Proxy-Authenticate: NTLM Q0hBTA==\r\n', 'Proxy-Authenticate: NTLM !!\r\n', 'Proxy-Authenticate: Basic realm="a, NTLM"\r\n', 'Proxy-Authenticate: Negotiate\r\n', `Proxy-Authenticate: NTLM ${'A'.repeat(20_000)}\r\n`, 'x: y\r\n'])).join('')
+            + r.pick(['\r\n', 'Content-Length: 0\r\n\r\n', 'Content-Length: 5\r\n\r\nhello', 'Content-Length: 5\r\n\r\nhe', 'Content-Length: 99999\r\n\r\n', 'Content-Length: x\r\n\r\n', 'Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n', 'Connection: close\r\nContent-Length: 0\r\n\r\n', ''])
+            + (r.chance(0.2) ? r.pick([OK, 'junk', '\x16\x03\x01']) : '');
+        await forAll(r => {
+            const wellFormed = r.chance(0.3);
+            const texts = wellFormed
+                ? [offer(r) + body(r), ...r.array(0, 2, () => challenge(r) + body(r)), OK]
+                : r.array(1, 5, () => hostile(r));
+            return { wellFormed, texts, answers: texts.map(text => ({ chunks: split(r, Buffer.from(text, 'latin1')), close: !wellFormed && r.chance(0.3) })) };
+        }, async input => {
+            proxy.answers.current = input.answers;
+            steps = 0;
+            const result = await attempt(config);
+            const context = JSON.stringify(input.texts.map(text => text.length > 300 ? `${text.slice(0, 300)}…` : text));
+            assert.ok(steps <= 3, `${context}: ${steps} steps`);
+            if (input.wellFormed) {
+                assert.equal(result.opened, true, `${context}: a well-formed exchange was refused (${result.error?.code} ${result.error?.message})`);
+                assert.equal(steps, input.texts.length - 1, context);
+                return;
+            }
+            // A tunnel needs a 2xx with complete headers as some answer's last bytes (the script restarts on a reconnect).
+            if (result.opened) assert.ok(input.texts.some(text => /^HTTP\/1\.1 200 OK\r\n(?:[^\r]*\r\n)*\r\n$/.test(text)), `${context}: tunnel opened`);
+            if (result.opened) return;
+            const e = result.error;
+            const clean = e?.code === 'ERR_ULTRATON_PROXY' || e?.code === 'ERR_ULTRATON_PROXY_AUTH' || e?.code === 'ECONNRESET' || e?.name === 'TimeoutError' || e?.name === 'AbortError';
+            assert.ok(clean, `${context}: unexpected failure ${e?.name} ${e?.code} ${e?.message}`);
+        });
+    });
+
     it('SOCKS5: a valid method choice and reply open the tunnel, anything else never does, and nothing hangs', async (t) => {
         const proxy = await hostileProxy(t);
         const config: ProxyConfig = { url: new URL(`socks5://127.0.0.1:${proxy.port}`), kind: 'socks5', resolve: 'local' };
