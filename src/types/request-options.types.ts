@@ -459,4 +459,32 @@ export interface UltraTonProxyOptions {
      * Smokescreen); DNS pinning is then up to the proxy, and only IP literals are still judged by UltraTon.
      */
     readonly resolve?: 'local' | 'proxy';
+    /**
+     * Signs in to an HTTP CONNECT proxy that asks for `NTLM` or `Negotiate` (Kerberos), with tokens your function
+     * makes: UltraTon runs the exchange with the proxy, on the CONNECT only, and never signs in unless this is set.
+     * Not accepted with a SOCKS5 proxy or together with `auth`. A sign-in the proxy refuses rejects with
+     * `ERR_ULTRATON_PROXY_AUTH`. See {@link UltraTonProxyNegotiate}.
+     */
+    readonly negotiate?: UltraTonProxyNegotiate;
+}
+
+/**
+ * The `proxy.negotiate` function. Called once per new connection to the proxy, after the proxy answered `407`, with
+ * the schemes it offered among the two UltraTon lets you answer. Return the sign-in for one of them, or `undefined`
+ * to give up. It never gets the target, the proxy's address or a header.
+ */
+export type UltraTonProxyNegotiate = (offer: {
+    /** The schemes the proxy offered, among `'NTLM'` and `'Negotiate'`, in the proxy's order. */
+    readonly schemes: readonly ('NTLM' | 'Negotiate')[];
+}) => UltraTonProxySignIn | undefined | Promise<UltraTonProxySignIn | undefined>;
+
+/** One sign-in to the proxy, for one connection: the scheme chosen and the tokens of its exchange. */
+export interface UltraTonProxySignIn {
+    /** One of the schemes offered. */
+    readonly scheme: 'NTLM' | 'Negotiate';
+    /**
+     * The next token to send, in base64 (at most 65 536 characters). `challenge` is the proxy's token in base64, and
+     * `undefined` for the first step. Called at most 3 times per connection.
+     */
+    step(challenge: string | undefined): string | Promise<string>;
 }

@@ -1,0 +1,5 @@
+**/node_modules
+*.md
+run.sh
+run.ps1
+docker-compose.yml

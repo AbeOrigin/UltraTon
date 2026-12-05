@@ -1,0 +1,2 @@
+# Everything here is copied into Linux images or read by Linux tools (bash, squid, krb5): LF only.
+* text=auto eol=lf

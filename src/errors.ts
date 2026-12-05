@@ -15,6 +15,7 @@ export const ERROR_CODES = [
     'ERR_ULTRATON_PAGE_OUT_OF_SCOPE',
     'ERR_ULTRATON_PLAIN_HTTP',
     'ERR_ULTRATON_PROXY',
+    'ERR_ULTRATON_PROXY_AUTH',
     'ERR_ULTRATON_REQUEST_BODY_LENGTH',
     'ERR_ULTRATON_REQUEST_BODY_TOO_LARGE',
     'ERR_ULTRATON_RESERVED_IP',
@@ -54,7 +55,14 @@ export class SecureHttpError extends Error {
 }
 
 /** DNS, connect, TLS or mid-body failure, or a response truncated against its `content-length`. `code` says which. */
-export class UltraTonNetworkError extends SecureHttpError {}
+export class UltraTonNetworkError extends SecureHttpError {
+    /**
+     * Only when a proxy refused the tunnel with `407`: the sign-in schemes it asked for, from its `proxy-authenticate`
+     * headers (`'Basic'`, `'Digest'`, `'NTLM'` and `'Negotiate'` in that spelling, any other name in lowercase; at
+     * most 8). Empty when it named none. Nothing else of those headers is kept.
+     */
+    declare readonly proxyAuthSchemes?: readonly string[];
+}
 /**
  * A timeout is a network failure too: `instanceof UltraTonNetworkError` catches it along with resets and refusals.
  * `code` says which: `ERR_ULTRATON_TIMEOUT` (the `timeoutMs` budget is spent) or `ERR_ULTRATON_SOCKET_TIMEOUT` (no

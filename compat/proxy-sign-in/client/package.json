@@ -1,0 +1,10 @@
+{
+  "name": "ultraton-proxy-sign-in-harness",
+  "private": true,
+  "type": "module",
+  "description": "Docker harness: UltraTon's proxy.negotiate against a real Squid and a real MIT Kerberos KDC. Never part of the ultraton package; installed only inside the client image (npm ci --ignore-scripts, then kerberos compiled from source).",
+  "devDependencies": {
+    "httpntlm": "1.8.15",
+    "kerberos": "7.1.0"
+  }
+}

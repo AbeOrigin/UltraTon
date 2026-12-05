@@ -147,6 +147,7 @@ export declare class UltraTonMemoryError extends SecureHttpError {
 
 ## UltraTonNetworkError (errors.d.ts)
 export declare class UltraTonNetworkError extends SecureHttpError {
+    readonly proxyAuthSchemes?: readonly string[];
 }
 
 ## UltraTonNetworkTimeoutError (errors.d.ts)
@@ -163,12 +164,24 @@ export interface UltraTonPaginateOptions<T = unknown> extends Omit<UltraTonReque
 export declare class UltraTonParseError extends SecureHttpError {
 }
 
+## UltraTonProxyNegotiate (types/request-options.types.d.ts)
+export type UltraTonProxyNegotiate = (offer: {
+    readonly schemes: readonly ('NTLM' | 'Negotiate')[];
+}) => UltraTonProxySignIn | undefined | Promise<UltraTonProxySignIn | undefined>;
+
 ## UltraTonProxyOptions (types/request-options.types.d.ts)
 export interface UltraTonProxyOptions {
     readonly url: string;
     readonly auth?: string;
     readonly ca?: TlsMaterial;
     readonly resolve?: 'local' | 'proxy';
+    readonly negotiate?: UltraTonProxyNegotiate;
+}
+
+## UltraTonProxySignIn (types/request-options.types.d.ts)
+export interface UltraTonProxySignIn {
+    readonly scheme: 'NTLM' | 'Negotiate';
+    step(challenge: string | undefined): string | Promise<string>;
 }
 
 ## UltraTonRedirect (types/request-response.d.ts)
@@ -352,6 +365,7 @@ ERR_ULTRATON_OPTION_RANGE
 ERR_ULTRATON_PAGE_OUT_OF_SCOPE
 ERR_ULTRATON_PLAIN_HTTP
 ERR_ULTRATON_PROXY
+ERR_ULTRATON_PROXY_AUTH
 ERR_ULTRATON_REQUEST_BODY_LENGTH
 ERR_ULTRATON_REQUEST_BODY_TOO_LARGE
 ERR_ULTRATON_RESERVED_IP

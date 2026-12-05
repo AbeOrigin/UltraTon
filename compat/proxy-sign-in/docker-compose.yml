@@ -1,0 +1,92 @@
+# UltraTon's proxy.negotiate against a real Squid and a real MIT Kerberos KDC. Run with run.sh or run.ps1.
+# Every name lives in the made-up domain ultraton.test, on one private network.
+name: ultraton-proxy-sign-in
+
+x-proxy: &proxy
+  build: { context: ., dockerfile: proxy/Dockerfile }
+  image: ultraton-proxy-sign-in/proxy
+  volumes: [ "shared:/shared:ro", "logs:/logs" ]
+  depends_on: { kdc: { condition: service_healthy } }
+  healthcheck:
+    # Squid listening on 3128 (0x0C38), read from /proc: a test connection would add a line to its access log.
+    test: [ "CMD", "grep", "-qE", ":0C38 [0-9A-F]+:0000 0A", "/proc/net/tcp", "/proc/net/tcp6" ]
+    interval: 1s
+    retries: 60
+
+services:
+  kdc:
+    build: { context: ., dockerfile: kdc/Dockerfile }
+    image: ultraton-proxy-sign-in/kdc
+    hostname: kdc
+    domainname: ultraton.test
+    networks: { corp: { aliases: [ kdc.ultraton.test ] } }
+    volumes: [ "shared:/shared" ]
+    healthcheck:
+      test: [ "CMD", "test", "-f", "/shared/kdc-ready" ]
+      interval: 1s
+      retries: 60
+
+  # Negotiate only, kept alive across the 407 (checks 1-4, 6, 8).
+  proxy:
+    <<: *proxy
+    hostname: proxy
+    domainname: ultraton.test
+    environment: { SQUID_CONF: negotiate }
+    networks: { corp: { aliases: [ proxy.ultraton.test ] } }
+
+  # NTLM only, ntlm_fake_auth (checks 1, 5, 6).
+  ntlm-proxy:
+    <<: *proxy
+    hostname: ntlm-proxy
+    domainname: ultraton.test
+    environment: { SQUID_CONF: ntlm }
+    networks: { corp: { aliases: [ ntlm-proxy.ultraton.test ] } }
+
+  # Negotiate and NTLM, closes after its first 407 (checks 1, 7).
+  closing-proxy:
+    <<: *proxy
+    hostname: closing-proxy
+    domainname: ultraton.test
+    environment: { SQUID_CONF: closing }
+    networks: { corp: { aliases: [ closing-proxy.ultraton.test ] } }
+
+  target:
+    build: { context: ., dockerfile: target/Dockerfile }
+    image: ultraton-proxy-sign-in/target
+    hostname: target
+    domainname: ultraton.test
+    networks: { corp: { aliases: [ target.ultraton.test ] } }
+    volumes: [ "shared:/shared" ]
+    healthcheck:
+      test: [ "CMD", "test", "-f", "/shared/target-ready" ]
+      interval: 1s
+      retries: 60
+
+  client:
+    build: { context: ., dockerfile: client/Dockerfile }
+    image: ultraton-proxy-sign-in/client
+    hostname: client
+    domainname: ultraton.test
+    networks: { corp: { aliases: [ client.ultraton.test ] } }
+    volumes:
+      - "shared:/shared:ro"
+      - "logs:/logs:ro"
+      # The branch's UltraTon, as is: its TypeScript sources and the package.json that makes them ES modules.
+      - "../../src:/ultraton/src:ro"
+      - "../../package.json:/ultraton/package.json:ro"
+    depends_on:
+      kdc: { condition: service_healthy }
+      proxy: { condition: service_healthy }
+      ntlm-proxy: { condition: service_healthy }
+      closing-proxy: { condition: service_healthy }
+      target: { condition: service_healthy }
+
+networks:
+  corp:
+    ipam:
+      config:
+        - subnet: 10.213.47.0/24
+
+volumes:
+  shared:
+  logs:

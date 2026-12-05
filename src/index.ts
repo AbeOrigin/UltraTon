@@ -37,6 +37,8 @@ export type {
   UltraTonRetryOptions,
   UltraTonRetryInfo,
   UltraTonProxyOptions,
+  UltraTonProxyNegotiate,
+  UltraTonProxySignIn,
   QueryValue,
 } from './types/request-options.types.ts';
 export type { UltraTonEvent, UltraTonEventStream, UltraTonExplainedAddress, UltraTonExplanation, UltraTonRedirect, UltraTonResponse, UltraTonStreamResponse, UltraTonWebSocket } from './types/request-response.ts';
