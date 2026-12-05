@@ -210,6 +210,7 @@ Every error the library raises is a `SecureHttpError`, apart from the `TypeError
 | `UltraTonNetworkError` | DNS, connect, TLS, reset or truncated response, or a compressed body that is corrupt or cut short | Node's or zlib's code (`ECONNREFUSED`, `ENOTFOUND`, `ECONNRESET`, `Z_DATA_ERROR`, …) |
 | `UltraTonNetworkError` | HTTP/2: the server never processed the request (a `REFUSED_STREAM` reset, or above a GOAWAY's last stream). `retry` retries it. | `NGHTTP2_REFUSED_STREAM` |
 | `UltraTonNetworkError` | The proxy refused the tunnel (CONNECT status or SOCKS5 reason), or answered outside its protocol | `ERR_ULTRATON_PROXY` |
+| `UltraTonNetworkError` | The proxy sign-in (`proxy.negotiate`) failed | `ERR_ULTRATON_PROXY_AUTH` |
 | `SecureHttpError` | More than 2 content-encodings on a response | `ERR_ULTRATON_CONTENT_ENCODING` |
 | `UltraTonMemoryError` | The body exceeded `maxBodySize` | — |
 | `UltraTonMemoryError` | HTTP/2: the response headers (a followed redirect's too) exceeded 16 KiB. On HTTP/1.1 the same overflow is an `UltraTonNetworkError` with `HPE_HEADER_OVERFLOW`. | — |
@@ -265,7 +266,8 @@ Every code UltraTon raises, what happened, and what to change. A test keeps this
 | `ERR_ULTRATON_CONTENT_ENCODING` | The response stacked more than two content-encodings. | Nothing on your side; `decompress: false` returns the body as received. |
 | `ERR_ULTRATON_PAGE_OUT_OF_SCOPE` | `paginate()`: a next page on another origin, or outside `baseUrl`. | Pages must stay on the first page's origin (and inside `baseUrl`); fetch the other origin with its own call. |
 | `ERR_ULTRATON_MAX_PAGES` | `paginate()`: a next page was left after `maxPages`. | Raise `maxPages`, or stop iterating earlier. |
-| `ERR_ULTRATON_PROXY` | The proxy refused the tunnel (CONNECT status or SOCKS5 reason) or answered outside its protocol. | Check `proxy.url`, `proxy.auth` and that the proxy allows CONNECT to that IP and port (or set `resolve: 'proxy'` for proxies that filter by hostname). |
+| `ERR_ULTRATON_PROXY` | The proxy refused the tunnel (CONNECT status or SOCKS5 reason) or answered outside its protocol. | Check `proxy.url`, `proxy.auth` and that the proxy allows CONNECT to that IP and port (or set `resolve: 'proxy'` for proxies that filter by hostname). On a 407, `error.proxyAuthSchemes` lists the sign-in schemes the proxy asked for. |
+| `ERR_ULTRATON_PROXY_AUTH` | The sign-in made through `proxy.negotiate` failed: the proxy refused it (`refused`), your function gave no usable sign-in or token (`no sign-in`, `invalid token`) or threw (`hook failed`), or the connection ended mid-exchange (`connection closed`). | Check that the proxy offers the scheme your function chose and that the user may use the proxy; `error.cause` holds what your function threw. |
 | `ERR_ULTRATON_AGENT_PROXY` | `createSecureAgents()`: the library tried to send a forward-proxy request (an absolute URL in the request line). | With axios, set `proxy: false`; proxies go in UltraTon's own client. |
 | `ERR_ULTRATON_AGENT_KEEP_ALIVE` | `createSecureAgents()`, on a Node release without the keep-alive fix: `keepAlive`, `maxSockets` or `maxTotalSockets` set on an agent. | Upgrade Node (see SECURITY.md); the agents cannot pool sockets safely before that. |
 | `ERR_ULTRATON_NON_CANONICAL_IP` | `createSecureAgents()`: a host such as `127.1` or `0x7f.0.0.1`. | Write the IP in its canonical dotted form. |

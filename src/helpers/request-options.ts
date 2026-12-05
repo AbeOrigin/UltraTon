@@ -1,6 +1,6 @@
 import { ACCEPT_ENCODING } from './body-reader.ts';
 import { isIP } from "node:net";
-import type { InternalRequestOptions, RedirectHeaders, ResolvedRequestOptions, SecureUltraTonRequestOptions, ReservedIpPolicy, TlsMaterial, TlsOptions, UltraTonClientOptions, UltraTonHeadersContext, UltraTonRetryInfo } from "../types/request-options.types.ts";
+import type { InternalRequestOptions, RedirectHeaders, ResolvedRequestOptions, SecureUltraTonRequestOptions, ReservedIpPolicy, TlsMaterial, TlsOptions, UltraTonClientOptions, UltraTonHeadersContext, UltraTonProxyNegotiate, UltraTonRetryInfo } from "../types/request-options.types.ts";
 import { DEFAULT_TIMEOUT_MS, INT32_MAX, MAX_REDIRECTS_CEILING, WS_MAX_MESSAGE_SIZE } from "../constants.ts";
 import { parseSafeUrl } from "./url-parser.ts";
 import { optionRange } from "../errors.ts";
@@ -798,7 +798,7 @@ function tlsOptions(value: unknown): TlsOptions {
     return tls;
 }
 
-const PROXY_OPTION_KEYS = ['url', 'auth', 'ca', 'resolve'];
+const PROXY_OPTION_KEYS = ['url', 'auth', 'ca', 'resolve', 'negotiate'];
 
 /**
  * `proxy` of the client: a URL string or { url, auth, ca, resolve }. The URL is operator configuration, so its host is
@@ -849,7 +849,17 @@ function proxyOption(value: unknown): ProxyConfig | undefined {
         throw new TypeError("UltraTon: 'proxy.ca' only applies to an https: proxy; a SOCKS5 proxy has no TLS of its own.");
     }
     const ca = tlsMaterial('proxy.ca', raw.ca);
+    if (raw.negotiate !== undefined && typeof raw.negotiate !== 'function') {
+        throw new TypeError(`UltraTon: Expected 'proxy.negotiate' to be a function, received ${describeValue(raw.negotiate)}.`);
+    }
+    if (raw.negotiate !== undefined && socks) {
+        throw new TypeError("UltraTon: 'proxy.negotiate' only applies to an http: or https: proxy.");
+    }
+    if (raw.negotiate !== undefined && raw.auth !== undefined) {
+        throw new TypeError("UltraTon: 'proxy.negotiate' cannot be combined with 'proxy.auth'.");
+    }
     return Object.freeze({
+        ...(raw.negotiate !== undefined ? { negotiate: raw.negotiate as UltraTonProxyNegotiate } : {}),
         url,
         kind: socks ? 'socks5' : 'connect',
         resolve: (url.protocol === 'socks5h:' ? 'proxy' : raw.resolve ?? 'local') as ProxyConfig['resolve'],
