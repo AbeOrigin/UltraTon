@@ -14,7 +14,7 @@ import tls from 'node:tls';
 import { createSecureServer } from 'node:http2';
 import { UltraTonClient } from '../src/http-client.ts';
 import { ipv6Available, mockDns, RESERVED, v4, v6 } from './fixtures/net-fixtures.ts';
-import { ipv6Bytes } from '../src/proxy/tunnel.ts';
+import { authSchemes, ipv6Bytes } from '../src/proxy/tunnel.ts';
 import { ClientFrames, echo } from './fixtures/ws-server.ts';
 
 const fixture = (name: string) => fs.readFileSync(new URL(`./fixtures/${name}`, import.meta.url));
@@ -34,8 +34,9 @@ async function eventually(check: () => boolean) {
 
 /**
  * `unreachable`: target hosts the proxy answers 502 for, as if it could not reach them. `hang`: never answers.
+ * `headers`: raw header lines added to a refusal (`status`).
  */
-async function connectProxy(t: TestContext, opts: { status?: number; tlsProxy?: boolean; hang?: boolean; unreachable?: string[] } = {}) {
+async function connectProxy(t: TestContext, opts: { status?: number; headers?: string[]; tlsProxy?: boolean; hang?: boolean; unreachable?: string[] } = {}) {
     const seen: Seen[] = [];
     let connections = 0;
     let tunnelsClosed = 0;
@@ -58,7 +59,7 @@ async function connectProxy(t: TestContext, opts: { status?: number; tlsProxy?: 
             seen.push({ target, headers: headerLines.join('\n').toLowerCase() });
             if (opts.hang) return;
             if (opts.status !== undefined && opts.status !== 200) {
-                client.end(`HTTP/1.1 ${opts.status} Refused\r\ncontent-length: 0\r\n\r\n`);
+                client.end(`HTTP/1.1 ${opts.status} Refused\r\n${(opts.headers ?? []).map(h => `${h}\r\n`).join('')}content-length: 0\r\n\r\n`);
                 return;
             }
             const colon = target.lastIndexOf(':');
@@ -167,9 +168,23 @@ for (const http2 of [false, true]) {
                     assert.equal(err.name, 'UltraTonNetworkError');
                     assert.equal(err.code, 'ERR_ULTRATON_PROXY');
                     assert.equal(err.message, `UltraTon: The proxy refused the tunnel (${status}).`);
+                    // Only a 407 says which sign-in the proxy asked for; this one named none.
+                    assert.deepEqual(err.proxyAuthSchemes, status === 407 ? [] : undefined);
                     return true;
                 });
             }
+        });
+
+        it('a 407 names the schemes the proxy offered and nothing else', async (t) => {
+            mockDns(t, { localhost: [v4('127.0.0.1')] });
+            const proxy = await connectProxy(t, { status: 407, headers: ['Proxy-Authenticate: Negotiate', 'Proxy-Authenticate: NTLM', 'Proxy-Authenticate: Basic realm="secret-realm"'] });
+            await assert.rejects(proxied(t, http2, proxy.url).get('https://localhost:9/'), (err: any) => {
+                assert.equal(err.code, 'ERR_ULTRATON_PROXY');
+                assert.equal(err.message, 'UltraTon: The proxy refused the tunnel (407).');
+                assert.deepEqual(err.proxyAuthSchemes, ['Negotiate', 'NTLM', 'Basic']);
+                assert.ok(!JSON.stringify({ ...err, m: err.message }).includes('secret-realm'));
+                return true;
+            });
         });
 
         it('tries the next validated address when the proxy cannot reach one', async (t) => {
@@ -601,6 +616,25 @@ describe('SOCKS5 proxy (protocol edges)', () => {
             });
         }
         assert.equal(proxy.connections(), 0);
+    });
+});
+
+describe('authSchemes', () => {
+    const h = (...lines: string[]) => lines.join('\r\n');
+
+    it('keeps the scheme names of every proxy-authenticate challenge, and nothing else', () => {
+        assert.deepEqual(authSchemes(h('Proxy-Authenticate: Negotiate', 'proxy-authenticate: NTLM', 'Proxy-Authenticate: Basic realm="corp"')), ['Negotiate', 'NTLM', 'Basic']);
+        assert.deepEqual(authSchemes(h('Proxy-Authenticate: Basic realm="a, NTLM b", negotiate')), ['Basic', 'Negotiate']);
+        assert.deepEqual(authSchemes(h('Proxy-Authenticate: Basic realm="a\\", NTLM b", Digest qop="auth", nonce="x"')), ['Basic', 'Digest']);
+        assert.deepEqual(authSchemes(h('proxy-authenticate: ntlm TlRMTVNTUAAC==')), ['NTLM']);
+        assert.deepEqual(authSchemes(h('proxy-authenticate: Bearer, bearer, X-Custom')), ['bearer', 'x-custom']);
+        assert.deepEqual(authSchemes(h('via: 1.1 p', 'www-authenticate: Basic')), []);
+    });
+
+    it('drops a name that is not a short token, and stops at 8 names', () => {
+        assert.deepEqual(authSchemes(h(`proxy-authenticate: ${'a'.repeat(33)}`)), []);
+        assert.deepEqual(authSchemes(h('proxy-authenticate: b@d, Basic')), ['Basic']);
+        assert.equal(authSchemes(h(...Array.from({ length: 20 }, (_, i) => `proxy-authenticate: s${i}`))).length, 8);
     });
 });
 

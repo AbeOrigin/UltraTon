@@ -54,7 +54,14 @@ export class SecureHttpError extends Error {
 }
 
 /** DNS, connect, TLS or mid-body failure, or a response truncated against its `content-length`. `code` says which. */
-export class UltraTonNetworkError extends SecureHttpError {}
+export class UltraTonNetworkError extends SecureHttpError {
+    /**
+     * Only when a proxy refused the tunnel with `407`: the sign-in schemes it asked for, from its `proxy-authenticate`
+     * headers (`'Basic'`, `'Digest'`, `'NTLM'` and `'Negotiate'` in that spelling, any other name in lowercase; at
+     * most 8). Empty when it named none. Nothing else of those headers is kept.
+     */
+    declare readonly proxyAuthSchemes?: readonly string[];
+}
 /**
  * A timeout is a network failure too: `instanceof UltraTonNetworkError` catches it along with resets and refusals.
  * `code` says which: `ERR_ULTRATON_TIMEOUT` (the `timeoutMs` budget is spent) or `ERR_ULTRATON_SOCKET_TIMEOUT` (no

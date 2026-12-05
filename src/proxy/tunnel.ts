@@ -45,8 +45,11 @@ const refusal = (message: string, final: boolean) => {
     return err;
 };
 
-const proxyError = (status: number) =>
-    refusal(`UltraTon: The proxy refused the tunnel (${status}).`, FINAL_PROXY_STATUSES.has(status));
+/** A refused CONNECT. `headers` (the proxy's header block) is read only for a 407, and only for its scheme names. */
+const proxyError = (status: number, headers = '') => {
+    const err = refusal(`UltraTon: The proxy refused the tunnel (${status}).`, FINAL_PROXY_STATUSES.has(status));
+    return status === 407 ? Object.assign(err, { proxyAuthSchemes: authSchemes(headers) }) : err;
+};
 
 /** The proxy's answer did not follow its protocol, was too large, or carried bytes past the handshake. */
 const malformedResponse = () => refusal('UltraTon: The proxy sent a malformed response.', false);
@@ -69,6 +72,58 @@ function statusOf(line: string): number | undefined {
     return line.length === 12 || line.charAt(12) === ' ' ? Number(digits) : undefined;
 }
 
+/** The values of every `name` header (given in lowercase) of a header block, trimmed. */
+function headerValues(headers: string, name: string): string[] {
+    const values: string[] = [];
+    for (const line of headers.split('\r\n')) {
+        const colon = line.indexOf(':');
+        if (colon > 0 && line.slice(0, colon).toLowerCase() === name) values.push(line.slice(colon + 1).trim());
+    }
+    return values;
+}
+
+const TOKEN_PUNCTUATION = "!#$%&'*+-.^_`|~";
+/** An HTTP token (RFC 9110 `tchar`s) of 1 to `max` characters. */
+const isToken = (text: string, max: number) => text.length >= 1 && text.length <= max
+    && [...text].every(c => (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || TOKEN_PUNCTUATION.includes(c));
+
+/** The first word of `text`: up to its first space or tab. */
+function firstWord(text: string): string {
+    const end = [...text].findIndex(c => c === ' ' || c === '\t');
+    return end === -1 ? text : text.slice(0, end);
+}
+
+const KNOWN_SCHEMES: Readonly<Record<string, string>> = { basic: 'Basic', digest: 'Digest', ntlm: 'NTLM', negotiate: 'Negotiate' };
+const MAX_SCHEMES = 8;
+const MAX_SCHEME_LENGTH = 32;
+
+/**
+ * The sign-in schemes a proxy asked for: the scheme name of every challenge in the `proxy-authenticate` headers of
+ * `headers` (a header block, without the status line), and nothing else of them. Challenges are split on commas outside
+ * quoted strings; a piece whose first word has an `=` is a parameter of the challenge before it. A name must be a token
+ * of at most 32 characters; at most 8 are kept, without repeats. No regex: proxy input.
+ */
+export function authSchemes(headers: string): string[] {
+    const found = new Map<string, string>();
+    for (const value of headerValues(headers, 'proxy-authenticate')) {
+        let piece = '';
+        let quoted = false;
+        let escaped = false;
+        for (const c of `${value},`) {
+            if (quoted && !escaped && c === '\\') { escaped = true; continue; }
+            if (c === '"' && !escaped) quoted = !quoted;
+            escaped = false;
+            if (c !== ',' || quoted) { piece += c; continue; }
+            const word = firstWord(piece.trim());
+            piece = '';
+            if (!isToken(word, MAX_SCHEME_LENGTH)) continue;
+            const key = word.toLowerCase();
+            if (!found.has(key) && found.size < MAX_SCHEMES) found.set(key, KNOWN_SCHEMES[key] ?? key);
+        }
+    }
+    return [...found.values()];
+}
+
 /** `host:port` for a CONNECT request target and its Host header, brackets around an IPv6 literal. */
 const authority = (host: string, port: number) => `${isIP(host) === 6 ? `[${host}]` : host}:${port}`;
 
@@ -82,9 +137,10 @@ function connectHandshake(proxy: ProxyConfig, host: string, port: number): Hands
             const end = received.indexOf('\r\n\r\n');
             if (end === -1) return undefined;
             // "HTTP/1.1 200 Connection established": only the status code is read, never echoed.
-            const status = statusOf(received.subarray(0, received.indexOf('\r\n')).toString('latin1'));
+            const lineEnd = received.indexOf('\r\n');
+            const status = statusOf(received.subarray(0, lineEnd).toString('latin1'));
             if (status === undefined) return malformedResponse();
-            if (status < 200 || status > 299) return proxyError(status);
+            if (status < 200 || status > 299) return proxyError(status, received.subarray(lineEnd + 2, end).toString('latin1'));
             return { consumed: end + 4, done: true };
         },
     };

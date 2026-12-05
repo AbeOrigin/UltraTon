@@ -147,6 +147,7 @@ export declare class UltraTonMemoryError extends SecureHttpError {
 
 ## UltraTonNetworkError (errors.d.ts)
 export declare class UltraTonNetworkError extends SecureHttpError {
+    readonly proxyAuthSchemes?: readonly string[];
 }
 
 ## UltraTonNetworkTimeoutError (errors.d.ts)
