@@ -30,6 +30,8 @@
     "lint:package": "publint --strict && attw --pack . --profile esm-only",
     "check:tsdoc": "node scripts/check-tsdoc.mjs",
     "check:api": "node scripts/check-api.mjs",
+    "health": "node scripts/code-health.mjs",
+    "health:gate": "node scripts/health-gate.mjs",
     "demo:http2:server": "node demo/http2.server.ts",
     "demo:http2:client": "node demo/http2.client.ts",
     "demo:server": "node demo/server.ts",
@@ -50,6 +52,7 @@
     "@arethetypeswrong/cli": "0.18.5",
     "@types/node": "^22",
     "publint": "0.3.25",
-    "typescript": "~7.0.2"
+    "typescript": "~7.0.2",
+    "typescript-api": "npm:typescript@5.9.3"
   }
 }
