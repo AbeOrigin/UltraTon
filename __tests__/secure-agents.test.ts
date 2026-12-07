@@ -220,16 +220,16 @@ describe('createSecureAgents: the TLS name is the host the socket goes to', () =
 
     it("a library's servername or Host header never becomes the name the certificate is checked against", async (t) => {
         const { port, cert } = await dnsOnlyServer(t);
-        const agents = agentsOf(t, { permitReservedIps: ['127.0.0.1'] });
+        const agents = agentsOf(t, { permitReservedIps: ['127.0.0.1'], tls: { ca: cert } });
         // The socket goes to 127.0.0.1: the certificate is checked against that address, whatever the library says.
-        await assert.rejects(get(`https://127.0.0.1:${port}/`, agents.https, { ca: cert, servername: 'localhost' }), certMismatch);
-        await assert.rejects(get(`https://127.0.0.1:${port}/`, agents.https, { ca: cert, headers: { host: 'localhost' } }), certMismatch);
+        await assert.rejects(get(`https://127.0.0.1:${port}/`, agents.https, { servername: 'localhost' }), certMismatch);
+        await assert.rejects(get(`https://127.0.0.1:${port}/`, agents.https, { headers: { host: 'localhost' } }), certMismatch);
     });
 
     it('a DNS name in the URL is the name checked, as before', async (t) => {
         mockDns(t, { localhost: [v4('127.0.0.1')] });
         const { port, cert } = await dnsOnlyServer(t);
-        const agents = agentsOf(t, { permitReservedIps: ['127.0.0.1'] });
-        assert.equal(await get(`https://localhost:${port}/`, agents.https, { ca: cert }), 'ok');
+        const agents = agentsOf(t, { permitReservedIps: ['127.0.0.1'], tls: { ca: cert } });
+        assert.equal(await get(`https://localhost:${port}/`, agents.https), 'ok');
     });
 });

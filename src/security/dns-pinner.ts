@@ -1,7 +1,7 @@
 import dnsPromises from 'node:dns/promises';
 import { BlockList, isIP, type LookupFunction } from 'node:net';
 import { SecureHttpError, UltraTonNetworkError } from '../errors.ts';
-import { isLoopbackHost } from '../helpers/url-parser.ts';
+import { isLoopbackName } from '../helpers/url-parser.ts';
 
 const reservedIps = new BlockList();
 
@@ -267,15 +267,26 @@ const reservedIpError = () => new SecureHttpError(
 );
 
 /**
+ * `name` without the dots it ends with. An index scan, not /\.+$/: that regex retries from every dot of a run and
+ * goes quadratic on a name like `a` + 64k dots + `b` (a second of blocked event loop).
+ */
+function withoutTrailingDots(name: string): string {
+    let end = name.length;
+    while (end > 0 && name.charCodeAt(end - 1) === 0x2e) end--;
+    return name.slice(0, end);
+}
+
+/**
  * Throws, as for a reserved IP, for a loopback name that the proxy would resolve (`resolve: 'proxy'`, `socks5h:`).
- * Nothing is looked up here then, but `localhost` and `*.localhost` (RFC 6761, trailing dots included) are loopback
- * by definition: the proxy would connect to its own loopback, a door 127.0.0.1 and [::1] do not open. Such a name is
+ * Nothing is looked up here then, but `localhost` and `*.localhost` (RFC 6761, trailing dots and empty labels
+ * included) and the hosts-file loopback names (`localhost.localdomain`, `ip6-localhost`, ...; see isLoopbackName) are
+ * loopback: the proxy would connect to its own loopback, a door 127.0.0.1 and [::1] do not open. Such a name is
  * allowed only when the policy allows loopback: `true`, an entry covering 127.0.0.1 or ::1, or the name itself (no
  * trailing dot). Any other name, and every IP literal (judged as itself by assertAllowedIp), passes.
  */
 export function assertProxyResolvedName(host: string, policy: ReservedIpPolicy): void {
-    const name = host.toLowerCase().replace(/\.+$/, '');
-    if (isIP(name) !== 0 || !isLoopbackHost(name)) return;
+    const name = withoutTrailingDots(host.toLowerCase());
+    if (isIP(name) !== 0 || !isLoopbackName(name)) return;
     if (permits(policy, '127.0.0.1', name) || permits(policy, '::1', name)) return;
     throw reservedIpError();
 }

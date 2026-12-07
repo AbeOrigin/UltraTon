@@ -7,7 +7,7 @@ import { IDLE_TIMEOUT, VERSION, WS_CLOSE_TIMEOUT_MS } from './constants.ts';
 import { Http1Engine } from './engines/http1.ts';
 import { Http2Engine } from './engines/http2.ts';
 import { Http2SessionManager } from './engines/http2-session-manager.ts';
-import { buildSafeRequestOptions, mergeClientDefaults, mergeClientOptions, resolveClientOptions, resolveRequestBody, retryOption, splitEventsOptions, splitPaginateOptions, splitStreamOptions, splitWebSocketOptions, timingsOption, withBodyContentType, withJsonContentType, withMethod, withQuery } from './helpers/request-options.ts';
+import { buildSafeRequestOptions, mergeClientDefaults, mergeClientOptions, printable, resolveClientOptions, resolveRequestBody, retryOption, splitEventsOptions, splitPaginateOptions, splitStreamOptions, splitWebSocketOptions, timingsOption, withBodyContentType, withJsonContentType, withMethod, withQuery } from './helpers/request-options.ts';
 import { assertProxyResolvedName, judgeAddresses, type ReservedIpPolicy } from './security/dns-pinner.ts';
 import { parseSafeUrl } from './helpers/url-parser.ts';
 import type { ClientDefaults, ResolvedClientOptions } from './helpers/request-options.ts';
@@ -96,7 +96,8 @@ const utf8 = new TextDecoder('utf-8', { fatal: true });
  * IIS's `%uXXXX` (one UTF-16 code unit) is decoded as well, so '%25u002e%25u002e' is the '..' IIS sees.
  */
 function lenientDecode(text: string): string {
-    const units = text.replace(/%u([0-9A-Fa-f]{4})/g, (_, hex: string) => String.fromCharCode(parseInt(hex, 16)));
+    // Any case: IIS reads '%U002e' as '%u002e'.
+    const units = text.replace(/%u([0-9a-f]{4})/gi, (_, hex: string) => String.fromCharCode(parseInt(hex, 16)));
     return units.replace(/(?:%[0-9A-Fa-f]{2})+/g, run => {
         try {
             return utf8.decode(Buffer.from(run.replace(/%/g, ''), 'hex'));
@@ -804,7 +805,7 @@ function assertNoReservedHeaders(merged: unknown): void {
     for (const name of Object.keys(headers)) {
         if (!isReservedHeaderSet(headers, name)) continue;
         const hint = name.toLowerCase() === 'sec-websocket-protocol' ? " Offer subprotocols with 'protocols'." : '';
-        throw new TypeError(`UltraTon: The '${name}' header is set by websocket() for the handshake.${hint}`);
+        throw new TypeError(`UltraTon: The '${printable(name)}' header is set by websocket() for the handshake.${hint}`);
     }
 }
 

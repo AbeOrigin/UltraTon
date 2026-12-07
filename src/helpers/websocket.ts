@@ -4,6 +4,7 @@ import type { IncomingHttpHeaders } from 'node:http';
 import type { Duplex } from 'node:stream';
 import { performance } from 'node:perf_hooks';
 import { LineBuffer } from './event-stream.ts';
+import { printable } from './request-options.ts';
 import { incompleteResponse, responseHeaders } from './response.ts';
 import { idleTimeout, toNetworkError, wsClosed, wsHandshake, wsMessageTooLarge, wsProtocol, wsSendBuffer } from '../errors.ts';
 import { WS_MAX_BUFFERED_BYTES } from '../constants.ts';
@@ -244,7 +245,7 @@ const isAppCloseCode = (code: number): boolean => Number.isInteger(code) && code
 /** What is wrong with the arguments of `close()`, if anything. */
 function closeArgsError(code: number, reason: unknown): TypeError | undefined {
     if (code !== 1000 && !isAppCloseCode(code)) {
-        return new TypeError(`UltraTon: Expected the close code to be 1000 or an integer from 3000 to 4999, received ${String(code)}.`);
+        return new TypeError(`UltraTon: Expected the close code to be 1000 or an integer from 3000 to 4999, received ${printable(String(code))}.`);
     }
     if (typeof reason !== 'string' || Buffer.byteLength(reason) > 123) {
         return new TypeError('UltraTon: Expected the close reason to be a string of at most 123 bytes of UTF-8.');

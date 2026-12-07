@@ -33,20 +33,22 @@ const VALUE_PIECES = ['ok', 'a', ' ', '\t', ';', ':', '=', 'é', '∑', '\r', '\
 const KEY_PIECES = ['x', 'auth', '-', 'a', ':', 'Host', '\r', '\n', '\0', ' ', 'é', '__proto__', '__PROTO__', 'constructor', 'Constructor', 'PROTOTYPE'];
 
 describe('fuzz: header validation', () => {
-    it('a header value (alone or in an array) throws if and only if it contains CR, LF or NUL', async () => {
+    it('a header value (alone or in an array) throws if and only if it has a unit outside tab, visible ASCII and 0x80-0xFF', async () => {
         await forAll(r => r.array(1, 6, () => r.pick(VALUE_PIECES)), pieces => {
             const value = pieces.join('');
-            const forbidden = /[\r\n\0]/.test(value);
+            const forbidden = /[^\t\x20-\x7E\x80-\xFF]/.test(value);
+            // CR, LF and NUL keep the message they always had.
+            const message = /[\r\n\0]/.test(value) ? /contains invalid CRLF characters/ : /contains an invalid character \(U\+[0-9A-F]{4}\)/;
             // Both forms reach the wire: the value alone, and inside an array.
             const asArray = pieces.length % 2 === 0;
             let threw: unknown;
             try { buildSafeRequestOptions({ headers: { 'x-test': asArray ? ['ok', value] : value } }); } catch (err) { threw = err; }
-            if (forbidden) assert.match(String((threw as Error)?.message), /contains invalid CRLF characters/, JSON.stringify(value));
+            if (forbidden) assert.match(String((threw as Error)?.message), message, JSON.stringify(value));
             else assert.equal(threw, undefined, JSON.stringify(value));
         });
     });
 
-    it('a header key throws for CR/LF/NUL or a pseudo-header, is otherwise kept or (prototype keys, any case) dropped, and never changes the prototype', async () => {
+    it('a header key throws for CR/LF/NUL, a pseudo-header, a name that is not a token or host, is otherwise kept or (prototype keys, any case) dropped, and never changes the prototype', async () => {
         await forAll(r => r.array(1, 4, () => r.pick(KEY_PIECES)), pieces => {
             const key = pieces.join('');
             let threw: unknown;
@@ -57,6 +59,10 @@ describe('fuzz: header validation', () => {
                 assert.match(String((threw as Error)?.message), /contains invalid CRLF characters/, JSON.stringify(key));
             } else if (key.startsWith(':')) {
                 assert.match(String((threw as Error)?.message), /pseudo-header/, JSON.stringify(key));
+            } else if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(key)) {
+                assert.match(String((threw as Error)?.message), /is not a valid header name/, JSON.stringify(key));
+            } else if (key.toLowerCase() === 'host') {
+                assert.match(String((threw as Error)?.message), /'host' header cannot be set/, JSON.stringify(key));
             } else {
                 assert.equal(threw, undefined, JSON.stringify(key));
                 const dropped = ['__proto__', 'constructor', 'prototype'].includes(key.toLowerCase());

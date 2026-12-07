@@ -1,6 +1,6 @@
 import { Readable } from 'node:stream';
 import { eventStreamIdle, eventTooLarge, notEventStream } from '../errors.ts';
-import { maxEventSizeOption } from './request-options.ts';
+import { maxEventSizeOption, printable } from './request-options.ts';
 import type { UltraTonEvent, UltraTonEventStream, UltraTonStreamResponse } from '../types/request-response.ts';
 import type { UltraTonEventsOptions } from '../types/request-options.types.ts';
 
@@ -344,7 +344,7 @@ function assertOptionsObject(options: EventsOptions): void {
 /** The other limits are the stream() call's: an option here that is not maxEventSize would be silently ignored. */
 function assertOnlyMaxEventSize(options: EventsOptions): void {
     const unknown = options && Object.keys(options).find(key => key !== 'maxEventSize');
-    if (unknown) throw new TypeError(`UltraTon: res.events() takes only maxEventSize, not '${unknown}'; set the other limits on the stream() call.`);
+    if (unknown) throw new TypeError(`UltraTon: res.events() takes only maxEventSize, not '${printable(unknown)}'; set the other limits on the stream() call.`);
 }
 
 const requestedMax = (options: EventsOptions): number | undefined =>

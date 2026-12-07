@@ -2,6 +2,7 @@ import { HTTP_CODES_REDIRECTS } from '../constants.ts';
 import { UltraTonRedirectError } from '../errors.ts';
 import { secureReviver } from './response.ts';
 import { trackedBody } from './body-reader.ts';
+import { printable } from './request-options.ts';
 import type { UltraTonStreamMethod, UltraTonStreamOptions } from '../types/request-options.types.ts';
 import type { UltraTonStreamResponse } from '../types/request-response.ts';
 
@@ -125,7 +126,7 @@ function assertFetchInit(init: unknown): void {
     if (typeof init !== 'object' || init === null) throw new TypeError("UltraTon: The fetch init must be an object.");
     for (const key of Object.keys(init)) {
         if (SUPPORTED.has(key) || IGNORED.has(key)) continue;
-        throw new TypeError(`UltraTon: Unsupported fetch option '${key}'. Configure the connection on the UltraTonClient instead.`);
+        throw new TypeError(`UltraTon: Unsupported fetch option '${printable(key)}'. Configure the connection on the UltraTonClient instead.`);
     }
 }
 

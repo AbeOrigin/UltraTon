@@ -2,6 +2,25 @@ import { Readable } from 'node:stream';
 import type { ReadableStream as NodeReadableStream } from 'node:stream/web';
 import { requestBodyLength, requestBodyTooLarge } from '../errors.ts';
 
+const TypedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype) as object;
+const typedArrayGetter = (name: string) => Object.getOwnPropertyDescriptor(TypedArrayPrototype, name)!.get!;
+const BYTE_LENGTH = typedArrayGetter('byteLength');
+const BYTE_OFFSET = typedArrayGetter('byteOffset');
+const BUFFER = typedArrayGetter('buffer');
+
+/**
+ * The real size of `bytes`, read by the typed array's own getter: a `length` or `byteLength` property the caller set on
+ * the object cannot change it (a Buffer claiming 0 bytes would go out with `content-length: 0` and its real bytes after).
+ */
+export const byteLengthOf = (bytes: Uint8Array): number => Reflect.apply(BYTE_LENGTH, bytes, []) as number;
+
+/** A plain Buffer over the same memory as `bytes`, whose length and slicing no property of the caller's object can change. */
+export const plainBytes = (bytes: Uint8Array): Buffer =>
+    Buffer.from(Reflect.apply(BUFFER, bytes, []) as ArrayBuffer, Reflect.apply(BYTE_OFFSET, bytes, []) as number, byteLengthOf(bytes));
+
+/** The size a body declares: a buffered body's real bytes, or a streamed body's `content-length` if it has one. */
+const declaredSize = (body: Buffer | StreamedBody): number | undefined => body instanceof StreamedBody ? body.length : byteLengthOf(body);
+
 /** Something a body chunk is written to: an `http.ClientRequest` or an HTTP/2 stream. */
 interface BodySink {
     readonly destroyed: boolean;
@@ -96,10 +115,12 @@ export class StreamedBody {
         let sent = 0;
         for await (const chunk of source) {
             const bytes = chunkBytes(chunk);
-            sent += bytes.length;
+            const size = byteLengthOf(bytes);
+            sent += size;
             this.#checkSize(sent);
-            if (bytes.length === 0) continue;
-            await writeChunk(sink, bytes);
+            if (size === 0) continue;
+            // A plain view: Node frames a chunk by its `length` (a chunked header), which the caller's object could fake.
+            await writeChunk(sink, plainBytes(bytes));
             afterWrite?.();
         }
         return sent;
@@ -156,8 +177,9 @@ export const isStreamBody = (body: unknown): body is AsyncIterable<unknown> =>
  */
 export function frameBody(headers: Record<string, string | string[] | undefined>, body: Buffer | StreamedBody | undefined, chunked: boolean): void {
     delete headers['transfer-encoding'];
-    if (body !== undefined && body.length !== undefined) {
-        headers['content-length'] = String(body.length);
+    const size = body === undefined ? undefined : declaredSize(body);
+    if (size !== undefined) {
+        headers['content-length'] = String(size);
         return;
     }
     delete headers['content-length'];
@@ -178,7 +200,8 @@ export function discardBody(body: unknown): void {
 export function limitRequestBody(body: Buffer | StreamedBody | undefined, limit: number | undefined): void {
     if (limit === undefined || body === undefined) return;
     if (body instanceof StreamedBody) body.limit = limit;
-    if (body.length !== undefined && body.length > limit) throw requestBodyTooLarge(limit);
+    const size = declaredSize(body);
+    if (size !== undefined && size > limit) throw requestBodyTooLarge(limit);
 }
 
 /**

@@ -4,7 +4,7 @@ import type { Duplex } from 'node:stream';
 import { UltraTonNetworkError, toNetworkError } from '../errors.ts';
 import type { TlsMaterial, UltraTonProxyNegotiate } from '../types/request-options.types.ts';
 import { ipv6Groups } from '../security/dns-pinner.ts';
-import { TLS_MIN_VERSION } from '../constants.ts';
+import { OWN_CONNECT_KEYS, VERIFY_TLS } from '../constants.ts';
 import { incompleteResponse } from '../helpers/response.ts';
 
 /** `proxy` once validated (see proxyOption). */
@@ -621,16 +621,21 @@ function dialProxy(proxy: ProxyConfig): { socket: net.Socket; secure: boolean } 
     const proxyHost = proxy.url.hostname.replace(/^\[|\]$/g, '');
     const secure = proxy.url.protocol === 'https:';
     const proxyPort = Number(proxy.url.port) || (secure ? 443 : DEFAULT_PORTS[proxy.kind]);
+    // Every key Node reads is the object's own (OWN_CONNECT_KEYS): a `path` or a CA polluted on Object.prototype would
+    // otherwise send the connection, proxy credentials included, to a local pipe, or trust that CA for the proxy.
+    // Verification is explicit (VERIFY_TLS): tls.connect's default follows NODE_TLS_REJECT_UNAUTHORIZED at runtime.
     const socket: net.Socket = secure
         ? tls.connect({
+            ...OWN_CONNECT_KEYS,
             host: proxyHost,
             port: proxyPort,
             ...(isIP(proxyHost) === 0 ? { servername: proxyHost } : {}),
-            ...(proxy.ca !== undefined ? { ca: proxy.ca } : {}),
-            minVersion: TLS_MIN_VERSION,
+            // Own key only: the config holds `ca` only when one was given.
+            ca: Object.hasOwn(proxy, 'ca') ? proxy.ca : undefined,
+            ...VERIFY_TLS,
             ALPNProtocols: ['http/1.1'],
         })
-        : net.connect({ host: proxyHost, port: proxyPort });
+        : net.connect({ ...OWN_CONNECT_KEYS, host: proxyHost, port: proxyPort });
     return { socket, secure };
 }
 

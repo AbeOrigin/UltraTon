@@ -18,7 +18,9 @@ export type RedirectHeaders = 'all' | 'safe';
 export interface UltraTonRequestOptions {
     /**
      * Key-value pairs for HTTP headers, as a plain object (a `Headers` or `Map` instance throws a `TypeError`).
-     * Pseudo-headers (keys starting with ':') are rejected, and so is 'host' on HTTP/2 (it is derived from the URL).
+     * Pseudo-headers (keys starting with ':') are rejected, and so is 'host' on both engines (it is derived from the
+     * URL). A name must be an RFC 9110 token as written, set once in any case; a value takes tab, visible ASCII and
+     * U+0080-U+00FF only (no CR, LF, NUL or other control character).
      */
     readonly headers?: Record<string, string | string[] | undefined>;
 

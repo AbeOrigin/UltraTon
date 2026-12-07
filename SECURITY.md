@@ -35,7 +35,7 @@ UltraTon's job is to keep a request from reaching somewhere it should not, and t
 - **Plain `http:` reaching a non-loopback address** without `allowPlainHttp`, or a redirect from https to http being followed (with or without it).
 - **A credential (`authorization`, `cookie`, `proxy-authorization`, `auth`) sent to another origin** after a redirect, or any header outside `accept`, `accept-encoding`, `accept-language`, `user-agent`, `content-type` and `content-length` with `redirectHeaders: 'safe'`.
 - **A request path escaping `baseUrl`.**
-- **Header injection**, meaning CRLF/NUL or pseudo-headers reaching the wire.
+- **Header injection**, meaning CRLF/NUL, another control character, a character above U+00FF (which HTTP/2 would truncate to a byte), a name that is not a token, a `host` header or pseudo-headers reaching the wire.
 - **Resource exhaustion**: memory beyond `maxBodySize`, a hang beyond `timeoutMs`/`socketTimeoutMs`, or superlinear CPU on attacker-controlled input.
 - **A truncated response resolving as if it were complete.**
 - **An error message that leaks the target's IP or hostname.**

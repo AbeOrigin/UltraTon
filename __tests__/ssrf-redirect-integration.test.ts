@@ -166,22 +166,21 @@ describe('UltraTonClient - IP literal SSRF and auth redirect leaks (real sockets
         }
     });
 
-    it('drops a caller host header on cross-origin redirects', async () => {
+    it('refuses a caller host header before the first hop, so none can follow a redirect', async () => {
         let hostSeenByB: string | undefined;
         const other = http.createServer((req, res) => { hostSeenByB = req.headers.host; res.end('OTHER'); });
         await new Promise<void>(r => other.listen(0, '127.0.0.1', r));
         const otherPort = (other.address() as AddressInfo).port;
+        lastHost = 'unset';
         try {
-            const res = await new UltraTonClient().get(`http://127.0.0.1:${port}/cross-origin/${otherPort}`, {
+            // A custom Host on HTTP/1 would reach another virtual host of an allowed address: refused, as on HTTP/2.
+            await assert.rejects(new UltraTonClient().get(`http://127.0.0.1:${port}/cross-origin/${otherPort}`, {
                 headers: { Host: 'attacker.example' },
                 maxRedirects: 1,
                 permitReservedIps: true
-            });
-            assert.equal(res.text(), 'OTHER');
-            // HTTP/1 still honours a custom Host on the first hop...
-            assert.equal(lastHost, 'attacker.example');
-            // ...but it must not follow the request to another origin.
-            assert.equal(hostSeenByB, `127.0.0.1:${otherPort}`);
+            }), (err: Error) => err instanceof TypeError && /^UltraTon: The 'host' header cannot be set/.test(err.message));
+            assert.equal(lastHost, 'unset');
+            assert.equal(hostSeenByB, undefined);
         } finally {
             other.close();
         }

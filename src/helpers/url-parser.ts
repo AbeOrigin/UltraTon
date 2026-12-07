@@ -12,6 +12,21 @@ export const isLoopbackHost = (hostname: string): boolean =>
     hostname === '[::1]' ||
     (isIP(hostname) === 4 && hostname.startsWith('127.'));
 
+/** Loopback names of common hosts files (Debian, Red Hat): a resolver on the proxy answers them with 127.0.0.1 or ::1. */
+const HOSTS_FILE_LOOPBACK: ReadonlySet<string> = new Set([
+    'localhost.localdomain', 'localhost4', 'localhost4.localdomain4', 'localhost6', 'localhost6.localdomain6',
+    'ip6-localhost', 'ip6-loopback',
+]);
+
+/**
+ * A name some resolver answers with a loopback address by definition, for a name resolved elsewhere (the proxy's
+ * resolver, `resolve: 'proxy'`): `localhost` as the last label whatever comes before it (empty labels included,
+ * `a..localhost`, `.localhost`), and the hosts-file loopback names. Wider than isLoopbackHost on purpose: there a
+ * name opens plain http, here it is refused. Lowercase, trailing dots already removed.
+ */
+export const isLoopbackName = (name: string): boolean =>
+    name === 'localhost' || name.endsWith('.localhost') || HOSTS_FILE_LOOPBACK.has(name);
+
 /**
  * Safely parses a URL, avoids logging malformed strings,
  * blocks inline credential usage per RFC 3986 §3.2.1, and enforces HTTPS (plain HTTP only for loopback names).

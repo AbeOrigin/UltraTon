@@ -78,9 +78,9 @@ describe('TLS floor in createSecureAgents()', () => {
         it(`uses ${TLS_MIN_VERSION} when the library asks for ${asked}`, { timeout: 5000 }, async (t) => {
             const url = await serveTls(t, false);
             const seen = spyTlsConnect(t);
-            const agents = createSecureAgents({ permitReservedIps: true });
+            const agents = createSecureAgents({ permitReservedIps: true, tls: { ca: CERT } });
             t.after(() => { agents.http.destroy(); agents.https.destroy(); });
-            assert.equal(await get(url, agents.https, { ca: CERT, minVersion: asked }), 'ok');
+            assert.equal(await get(url, agents.https, { minVersion: asked }), 'ok');
             assert.equal(seen.length, 1);
             assert.equal(seen[0].minVersion, TLS_MIN_VERSION);
         });

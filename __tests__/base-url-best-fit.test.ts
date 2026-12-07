@@ -24,6 +24,10 @@ const ESCAPING = {
     'U+2044 double-encoded': '..%25E2%2581%2584..%25E2%2581%2584secret',
     'IIS %u double-encoded': '%25u002e%25u002e%25u002fsecret',
     'IIS %u triple-encoded': '%2525u002e%2525u002e%2525u002fsecret',
+    // IIS reads %U as %u: the decoding here must too.
+    'IIS %U uppercase, double-encoded': '%25U002E%25U002E%25U002Fsecret',
+    'IIS %u/%U mixed case, double-encoded': '%25U002e%25u002E%25U002fsecret',
+    'IIS %U uppercase, triple-encoded': '%2525U002e%2525U002e%2525U002fsecret',
 };
 
 const LEGIT = ['naïve résumé.pdf', '日本語/ファイル.txt', 'price¥100', 'v1.2⁄draft', 'emoji\u{1F600}.png', 'wait…', 'a..b/ñ.c', 'हिंदी.txt'];
