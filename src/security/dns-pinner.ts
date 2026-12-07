@@ -106,17 +106,20 @@ export type ReservedIpPolicy = boolean | readonly string[];
 // validated allowlist is one such list, used by every request (agent lookup, IP checks, the HTTP/2 pool key).
 const keysOfFrozenLists = new WeakMap<readonly string[], string>();
 
+/** The key of a non-empty list: remembered for a frozen one, worked out each time for any other. */
+function listKey(policy: readonly string[]): string {
+    const frozen = Object.isFrozen(policy);
+    const known = frozen ? keysOfFrozenLists.get(policy) : undefined;
+    if (known !== undefined) return known;
+    const key = 'list:' + policy.map(entry => entry.toLowerCase()).sort().join(',');
+    if (frozen) keysOfFrozenLists.set(policy, key);
+    return key;
+}
+
 /** Stable identity of a policy: equal for lists that differ only in order or case. Also keys the compiled cache and the HTTP/2 pool. */
 export function policyKey(policy: ReservedIpPolicy): string {
     if (typeof policy === 'boolean') return policy ? 'all' : 'deny';
-    if (policy.length === 0) return 'deny';
-    const frozen = Object.isFrozen(policy);
-    let key = frozen ? keysOfFrozenLists.get(policy) : undefined;
-    if (key === undefined) {
-        key = 'list:' + policy.map(entry => entry.toLowerCase()).sort().join(',');
-        if (frozen) keysOfFrozenLists.set(policy, key);
-    }
-    return key;
+    return policy.length === 0 ? 'deny' : listKey(policy);
 }
 
 // IPv4 and IPv6 rules live in separate lists on purpose, and no address is ever judged by both. BlockList checks a
@@ -132,48 +135,63 @@ interface CompiledAllowlist {
 // (a handful per process). Upgrade path: bound it with a small LRU if lists are ever built from request-time input.
 const compiledAllowlists = new Map<string, CompiledAllowlist>();
 
-function compileAllowlist(entries: readonly string[], key: string): CompiledAllowlist {
-    let compiled = compiledAllowlists.get(key);
-    if (compiled) return compiled;
+/** A `network/prefix` entry goes to the list of its network's family. */
+function addSubnet(compiled: CompiledAllowlist, network: string, prefix: number): void {
+    if (isIP(network) === 4) compiled.ipv4.addSubnet(network, prefix, 'ipv4');
+    else compiled.ipv6.addSubnet(network, prefix, 'ipv6');
+}
 
-    compiled = { ipv4: new BlockList(), ipv6: new BlockList(), hostnames: new Set() };
-    for (const entry of entries) {
-        const lower = entry.toLowerCase();
-        const slash = lower.indexOf('/');
-        if (slash !== -1) {
-            const network = lower.slice(0, slash);
-            if (isIP(network) === 4) compiled.ipv4.addSubnet(network, Number(lower.slice(slash + 1)), 'ipv4');
-            else compiled.ipv6.addSubnet(network, Number(lower.slice(slash + 1)), 'ipv6');
-        } else if (isIP(lower) === 4) {
-            compiled.ipv4.addAddress(lower, 'ipv4');
-        } else if (isIP(lower) === 6) {
-            compiled.ipv6.addAddress(lower, 'ipv6');
-        } else {
-            compiled.hostnames.add(lower);
-        }
-    }
+/** One allowlist entry: a CIDR, an IP, or else a hostname (lowercased). */
+function addEntry(compiled: CompiledAllowlist, entry: string): void {
+    const lower = entry.toLowerCase();
+    const slash = lower.indexOf('/');
+    if (slash !== -1) return addSubnet(compiled, lower.slice(0, slash), Number(lower.slice(slash + 1)));
+    const family = isIP(lower);
+    if (family === 4) compiled.ipv4.addAddress(lower, 'ipv4');
+    else if (family === 6) compiled.ipv6.addAddress(lower, 'ipv6');
+    else compiled.hostnames.add(lower);
+}
+
+function compileAllowlist(entries: readonly string[], key: string): CompiledAllowlist {
+    const cached = compiledAllowlists.get(key);
+    if (cached) return cached;
+
+    const compiled: CompiledAllowlist = { ipv4: new BlockList(), ipv6: new BlockList(), hostnames: new Set() };
+    for (const entry of entries) addEntry(compiled, entry);
     compiledAllowlists.set(key, compiled);
     return compiled;
 }
 
-/** The 8 groups of an IPv6 address in any spelling (compressed, expanded, dotted tail); `undefined` if it does not parse. */
-export function ipv6Groups(ip: string): number[] | undefined {
-    let text = ip.split('%')[0];
+/** `text` with a dotted IPv4 tail written as two hex groups; `undefined` when what looks like a tail is not an IPv4. */
+function hexTail(text: string): string | undefined {
     const tail4 = /\d+\.\d+\.\d+\.\d+$/.exec(text)?.[0];
-    if (tail4 !== undefined) {
-        const [a, b, c, d] = tail4.split('.').map(Number);
-        if (isIP(tail4) !== 4) return undefined;
-        text = `${text.slice(0, -tail4.length)}${(a << 8 | b).toString(16)}:${(c << 8 | d).toString(16)}`;
-    }
+    if (tail4 === undefined) return text;
+    if (isIP(tail4) !== 4) return undefined;
+    const [a, b, c, d] = tail4.split('.').map(Number);
+    return `${text.slice(0, -tail4.length)}${(a << 8 | b).toString(16)}:${(c << 8 | d).toString(16)}`;
+}
+
+const colonGroups = (part: string | undefined): string[] => (part ? part.split(':') : []);
+
+/** The 8 groups of an IPv6 address as text, a `::` expanded to the zeros it stands for; `undefined` when the shape is wrong. */
+function eightGroups(text: string): string[] | undefined {
     const halves = text.split('::');
     if (halves.length > 2) return undefined;
-    const head = halves[0] ? halves[0].split(':') : [];
-    const rest = halves[1] ? halves[1].split(':') : [];
+    const head = colonGroups(halves[0]);
+    const rest = colonGroups(halves[1]);
     const gap = 8 - head.length - rest.length;
-    if (halves.length === 2 ? gap < 1 : gap !== 0) return undefined;
-    const groups = [...head, ...Array<string>(halves.length === 2 ? gap : 0).fill('0'), ...rest]
-        .map(group => /^[0-9a-f]{1,4}$/i.test(group) ? parseInt(group, 16) : NaN);
-    return groups.some(Number.isNaN) ? undefined : groups;
+    const compressed = halves.length === 2;
+    if (compressed ? gap < 1 : gap !== 0) return undefined;
+    return [...head, ...Array<string>(compressed ? gap : 0).fill('0'), ...rest];
+}
+
+/** The 8 groups of an IPv6 address in any spelling (compressed, expanded, dotted tail); `undefined` if it does not parse. */
+export function ipv6Groups(ip: string): number[] | undefined {
+    const text = hexTail(ip.split('%')[0]);
+    const groups = text === undefined ? undefined : eightGroups(text);
+    if (groups === undefined) return undefined;
+    const numbers = groups.map(group => /^[0-9a-f]{1,4}$/i.test(group) ? parseInt(group, 16) : NaN);
+    return numbers.some(Number.isNaN) ? undefined : numbers;
 }
 
 /**
@@ -182,13 +200,21 @@ export function ipv6Groups(ip: string): number[] | undefined {
  * `::` and `::1` are the unspecified and loopback addresses, not IPv4-compatible ones, so they stay native IPv6.
  */
 function embeddedIpv4(groups: number[]): string | undefined {
-    const zeros = (from: number, to: number) => groups.slice(from, to).every(group => group === 0);
-    const embeds =
-        (zeros(0, 5) && groups[5] === 0xffff) ||
-        (zeros(0, 6) && !(groups[6] === 0 && groups[7] <= 1)) ||
-        (groups[0] === 0x64 && groups[1] === 0xff9b && (zeros(2, 6) || groups[2] === 1));
+    const embeds = isIpv4Mapped(groups) || isIpv4Compatible(groups) || isNat64(groups);
     return embeds ? `${groups[6] >> 8}.${groups[6] & 255}.${groups[7] >> 8}.${groups[7] & 255}` : undefined;
 }
+
+const zeros = (groups: number[], from: number, to: number): boolean => groups.slice(from, to).every(group => group === 0);
+
+/** ::ffff:0:0/96 */
+const isIpv4Mapped = (groups: number[]): boolean => zeros(groups, 0, 5) && groups[5] === 0xffff;
+
+/** ::/96, without `::` and `::1` (the unspecified and loopback addresses). */
+const isIpv4Compatible = (groups: number[]): boolean => zeros(groups, 0, 6) && !(groups[6] === 0 && groups[7] <= 1);
+
+/** 64:ff9b::/96 and the local-use 64:ff9b:1::/48. */
+const isNat64 = (groups: number[]): boolean =>
+    groups[0] === 0x64 && groups[1] === 0xff9b && (zeros(groups, 2, 6) || groups[2] === 1);
 
 /**
  * An address is judged by exactly one family, so a rule of one family never widens into the other: native IPv4 by the
@@ -204,6 +230,13 @@ function coveredByAllowlist(ip: string, { ipv4, ipv6 }: CompiledAllowlist): bool
     return embedded === undefined ? ipv6.check(ip, 'ipv6') : ipv4.check(embedded, 'ipv4');
 }
 
+/** Whether the allowlist names `ip` (an address or a CIDR) or the `hostname` that was asked for (exact, no wildcards). */
+function allowedByList(ip: string, list: readonly string[], hostname?: string): boolean {
+    const compiled = compileAllowlist(list, policyKey(list));
+    if (coveredByAllowlist(ip, compiled)) return true;
+    return hostname !== undefined && compiled.hostnames.has(hostname.toLowerCase().replace(/^\[|\]$/g, ''));
+}
+
 /**
  * Throws when `ip` is reserved and `policy` does not allow it. `hostname` is the name the caller asked for (the
  * literal itself for an IP-literal URL); only a hostname entry of the list can match it.
@@ -211,12 +244,7 @@ function coveredByAllowlist(ip: string, { ipv4, ipv6 }: CompiledAllowlist): bool
  */
 export function assertAllowedIp(ip: string, policy: ReservedIpPolicy, hostname?: string): void {
     if (policy === true || !isReservedIp(ip)) return;
-
-    if (typeof policy !== 'boolean' && policy.length > 0) {
-        const compiled = compileAllowlist(policy, policyKey(policy));
-        if (coveredByAllowlist(ip, compiled)) return;
-        if (hostname !== undefined && compiled.hostnames.has(hostname.toLowerCase().replace(/^\[|\]$/g, ''))) return;
-    }
+    if (typeof policy !== 'boolean' && policy.length > 0 && allowedByList(ip, policy, hostname)) return;
 
     throw new SecureHttpError(
         'UltraTon: Target resolves to a prohibited internal/reserved network IP. ' +
@@ -260,34 +288,40 @@ export interface JudgedAddress extends PinnedAddress {
  * one. An empty answer, or an entry that is not an IP address, is a resolution failure and throws.
  */
 export async function judgeAddresses(hostname: string, policy: ReservedIpPolicy = false, plainHttp = false): Promise<JudgedAddress[]> {
-    const literal = isIP(hostname);
-    let pinned: PinnedAddress[];
-    if (literal !== 0) {
-        pinned = [{ address: hostname, family: literal as 4 | 6 }];
-    } else {
-        const answer: unknown = await dnsPromises.lookup(hostname, { all: true }).catch((err: NodeJS.ErrnoException) => {
-            throw resolutionFailed(err.code || 'UNKNOWN_DNS_ERROR');
-        });
-        if (!Array.isArray(answer) || answer.length === 0) throw resolutionFailed('ENODATA');
-        pinned = [];
-        for (const entry of answer) {
-            const address = (entry as { address?: unknown } | null)?.address;
-            // isReservedIp() calls a non-IP "not reserved": never let one through as if it were a public address.
-            const family = typeof address === 'string' ? isIP(address) : 0;
-            if (family === 0) throw resolutionFailed('EBADRESP');
-            pinned.push({ address: address as string, family: family as 4 | 6 });
-        }
-    }
+    const pinned = await addressesOf(hostname);
     // Only once the whole answer is known to be well formed.
-    return pinned.map(entry => {
-        try {
-            if (plainHttp) assertLoopbackIp(entry.address);
-            assertAllowedIp(entry.address, policy, hostname);
-            return { ...entry, allowed: true };
-        } catch (err) {
-            return { ...entry, allowed: false, error: err as SecureHttpError };
-        }
+    return pinned.map(entry => judgeOne(entry, hostname, policy, plainHttp));
+}
+
+/** One entry of a DNS answer as an address: anything that is not a string holding an IP is a resolution failure. */
+function wellFormed(entry: unknown): PinnedAddress {
+    const address = (entry as { address?: unknown } | null)?.address;
+    // isReservedIp() calls a non-IP "not reserved": never let one through as if it were a public address.
+    const family = typeof address === 'string' ? isIP(address) : 0;
+    if (family === 0) throw resolutionFailed('EBADRESP');
+    return { address: address as string, family: family as 4 | 6 };
+}
+
+/** What `hostname` stands for: itself when it is an IP literal (never resolved), else its DNS answer, checked for shape. */
+async function addressesOf(hostname: string): Promise<PinnedAddress[]> {
+    const literal = isIP(hostname);
+    if (literal !== 0) return [{ address: hostname, family: literal as 4 | 6 }];
+    const answer: unknown = await dnsPromises.lookup(hostname, { all: true }).catch((err: NodeJS.ErrnoException) => {
+        throw resolutionFailed(err.code || 'UNKNOWN_DNS_ERROR');
     });
+    if (!Array.isArray(answer) || answer.length === 0) throw resolutionFailed('ENODATA');
+    return answer.map(wellFormed);
+}
+
+/** One address as the policy judges it: the loopback rule first with `plainHttp`, then the reserved-IP policy. */
+function judgeOne(entry: PinnedAddress, hostname: string, policy: ReservedIpPolicy, plainHttp: boolean): JudgedAddress {
+    try {
+        if (plainHttp) assertLoopbackIp(entry.address);
+        assertAllowedIp(entry.address, policy, hostname);
+        return { ...entry, allowed: true };
+    } catch (err) {
+        return { ...entry, allowed: false, error: err as SecureHttpError };
+    }
 }
 
 /**
