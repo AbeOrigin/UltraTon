@@ -80,7 +80,7 @@ describe('HTTP/1.1: the strict parser whatever the process flags', () => {
         const child = fileURLToPath(new URL('./fixtures/strict-parser-child.ts', import.meta.url));
         const guard = new URL('./fixtures/loopback-only.ts', import.meta.url).href;
         const { NODE_DEBUG: _off, ...base } = process.env;
-        const { stdout } = await promisify(execFile)(process.execPath, ['--import', guard, child],
+        const { stdout } = await promisify(execFile)(process.execPath, ['--experimental-strip-types', '--import', guard, child],
             { env: { ...base, NODE_OPTIONS: '--insecure-http-parser' }, timeout: 15_000 });
         const { get, ws } = JSON.parse(stdout) as { get: string; ws: string };
         assert.match(get, /^UltraTonNetworkError HPE_/);

@@ -13,12 +13,15 @@ import { UltraTonClient } from '../src/http-client.ts';
 
 type Seen = Record<string, string | undefined>;
 
-/** '/to?u=<url>' redirects (302) to that URL; anything else answers with the request headers as JSON. */
+/** Redirect targets the test registered (see via): a request never names where it is sent, only which registered one. */
+const targets: string[] = [];
+
+/** '/to/<n>' redirects (302) to the n-th registered target; anything else answers with the request headers as JSON. */
 async function serve(t: TestContext, http2: boolean) {
     const handler = (req: http.IncomingMessage, res: http.ServerResponse) => {
-        const url = new URL(String(req.url), 'http://x');
-        if (url.pathname === '/to') {
-            res.writeHead(302, { location: String(url.searchParams.get('u')) });
+        const target = /^\/to\/(\d+)$/.exec(String(req.url))?.[1];
+        if (target !== undefined && targets[Number(target)] !== undefined) {
+            res.writeHead(302, { location: targets[Number(target)] });
             res.end();
             return;
         }
@@ -39,7 +42,7 @@ async function serve(t: TestContext, http2: boolean) {
     return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 }
 
-const via = (from: string, to: string) => `${from}/to?u=${encodeURIComponent(to)}`;
+const via = (from: string, to: string) => `${from}/to/${targets.push(to) - 1}`;
 
 for (const http2 of [false, true]) {
     describe(`headers function across a redirect (${http2 ? 'h2c' : 'HTTP/1.1'})`, () => {

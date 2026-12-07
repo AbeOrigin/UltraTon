@@ -61,7 +61,7 @@ async function readAll(body: ReadableStream<Uint8Array>): Promise<Buffer> {
 
 describe('a streamed body sent one byte per chunk', () => {
     it('holds blocks while unread, and backpressure still stops the server (HTTP/1 chunks)', async (t) => {
-        const body = randomBytes(1 * MIB);
+        const body = randomBytes(8 * MIB); // more than the loopback buffers of a Linux runner take
         const sent = { bytes: 0 };
         const url = await listen(t, oneByteServer(body, sent));
         const client = new UltraTonClient({ permitReservedIps: true, maxBodySize: 64 * MIB });

@@ -25,14 +25,6 @@ const NULL_BODY_STATUS = new Set([204, 205, 304]);
  */
 const dropped = new FinalizationRegistry<() => void>(abandon => abandon());
 
-/** A branch of a clone()'s tee -> the stream that dropped watches: while the branch is reachable, so is the stream. */
-const keepsAlive = new WeakMap<object, object>();
-
-function keepAlive(source: object | null, ...branches: (object | null)[]): void {
-    if (!source) return;
-    for (const branch of branches.filter(Boolean)) keepsAlive.set(branch as object, source);
-}
-
 /**
  * `body` as the stream to give the Response, watched by `dropped`. The engine refers to its own body stream while
  * the connection is open, so that one never becomes garbage: the Response then gets a stream of its own around it.
@@ -41,7 +33,7 @@ function collectable(body: ReadableStream<Uint8Array>): ReadableStream<Uint8Arra
     const tracked = trackedBody(body);
     if (!tracked) return body;
     const own = tracked.engineHeld ? pullThrough(body) : body;
-    dropped.register(own, tracked.abandon);
+    dropped.register(own, tracked.abandon, own);
     return own;
 }
 
@@ -83,10 +75,9 @@ class UltraTonFetchResponse extends Response {
     }
 
     override clone(): UltraTonFetchResponse {
-        const source = this.body;
+        // A tee's branches outlive the stream dropped watches, so a cloned Response is no longer abandoned by GC.
+        if (this.body) dropped.unregister(this.body);
         const copy = super.clone();
-        // The tee's two branches must keep the watched stream alive (see keepsAlive), or collecting one frees the other.
-        keepAlive(source, this.body, copy.body);
         return new UltraTonFetchResponse(copy.body, { status: this.status, statusText: this.statusText, headers: this.headers }, this.url, this.redirected);
     }
 }
