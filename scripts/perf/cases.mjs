@@ -23,6 +23,11 @@ export const CASES = [
   { name: 'followRedirect, same origin', file: 'src/helpers/redirect-headers.ts',
     run: (m) => () => m.followRedirect(302, '/next', new URL('https://api.example.com/items'), { method: 'GET' },
       { method: 'GET', maxRedirects: 5, headers: { accept: 'application/json', authorization: 'Bearer x' } }, 0) },
+  { name: 'toNetworkError, refused', file: 'src/errors.ts', run: (m) => { const err = { code: 'ECONNREFUSED', message: 'connect ECONNREFUSED 10.0.0.5:8080' }; return () => m.toNetworkError(err); } },
+  { name: 'isUltraTonError, with code', file: 'src/errors.ts', run: (m) => { const err = { name: 'UltraTonHttpError', code: 'ERR_ULTRATON_HTTP' }; return () => m.isUltraTonError(err, 'ERR_ULTRATON_HTTP'); } },
+  { name: 'responseHeaders, six headers', file: 'src/helpers/response.ts',
+    run: (m) => { const raw = { ':status': '200', 'content-type': 'application/json', 'content-length': '123', 'x-a': '1', 'x-b': '2', 'cache-control': 'no-store' }; return () => m.responseHeaders(raw); } },
+  { name: 'declaredBodyLength', file: 'src/helpers/response.ts', run: (m) => { const headers = { 'content-length': '123' }; return () => m.declaredBodyLength('GET', 200, headers); } },
   { name: 'formatDebugLine, response', file: 'src/helpers/debug-log.ts', run: (m) => () => m.formatDebugLine('response', MESSAGE, true) },
   { name: 'parseEventStream, 200 events', file: 'src/helpers/event-stream.ts',
     run: (m) => {
