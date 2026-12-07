@@ -1,0 +1,35 @@
+// What `npm run perf:compare` measures: one entry per exported function that a refactor of its file can slow down, with a
+// realistic input. `run(module)` builds the work once and returns the thunk to time (sync or async). An internal function
+// (`proxyOption`, `sanitizeHeaders`, `#send`) is measured through the exported function that calls it. Add an entry when you
+// refactor a file that has none; `node scripts/perf-compare.mjs --check` runs each one once, so a wrong input shows up.
+const LINK = '<https://api.example.com/items?page=2>; rel="next", <https://api.example.com/items?page=9>; rel="last"';
+const MESSAGE = { request: { method: 'GET', origin: 'https://api.example.com', path: '/items' }, statusCode: 200, durationMs: 12.3 };
+
+const events = (count) => 'id: 1\nevent: tick\ndata: {"n":1,"ok":true}\n\n'.repeat(count) + ': comment\n\n';
+
+export const CASES = [
+  { name: 'nextLink, two links', file: 'src/helpers/link-header.ts', run: (m) => () => m.nextLink(LINK) },
+  { name: 'parseSafeUrl', file: 'src/helpers/url-parser.ts', run: (m) => () => m.parseSafeUrl('https://api.example.com/v1/items?x=1') },
+  { name: 'assertAllowedIp, IPv4', file: 'src/security/dns-pinner.ts', run: (m) => () => m.assertAllowedIp('93.184.216.34', false, 'example.com') },
+  { name: 'assertAllowedIp, IPv6', file: 'src/security/dns-pinner.ts', run: (m) => () => m.assertAllowedIp('2001:4860:4860::8888', false, 'example.com') },
+  { name: 'isReservedIp, mapped IPv4', file: 'src/security/dns-pinner.ts', run: (m) => () => m.isReservedIp('::ffff:10.0.0.1') },
+  { name: 'resolveClientOptions, with proxy', file: 'src/helpers/request-options.ts',
+    run: (m) => () => m.resolveClientOptions({ timeoutMs: 5000, maxBodySize: 1024, proxy: 'http://egress.corp:3128' }, 'UltraTon/perf') },
+  { name: 'buildSafeRequestOptions, headers and auth', file: 'src/helpers/request-options.ts',
+    run: (m) => () => m.buildSafeRequestOptions({ method: 'GET', auth: 'user:pass', headers: { accept: 'application/json', 'x-request-id': 'abc123', 'user-agent': 'perf' } }) },
+  { name: 'resolveRequestBody, json', file: 'src/helpers/request-options.ts', run: (m) => () => m.resolveRequestBody({ method: 'POST', json: { a: 1, b: [1, 2, 3] } }) },
+  { name: 'mergeClientOptions', file: 'src/helpers/request-options.ts',
+    run: (m) => () => m.mergeClientOptions({ timeoutMs: 5000, headers: { accept: 'application/json' } }, { maxBodySize: 2048, headers: { 'x-a': '1' } }) },
+  { name: 'followRedirect, same origin', file: 'src/helpers/redirect-headers.ts',
+    run: (m) => () => m.followRedirect(302, '/next', new URL('https://api.example.com/items'), { method: 'GET' },
+      { method: 'GET', maxRedirects: 5, headers: { accept: 'application/json', authorization: 'Bearer x' } }, 0) },
+  { name: 'formatDebugLine, response', file: 'src/helpers/debug-log.ts', run: (m) => () => m.formatDebugLine('response', MESSAGE, true) },
+  { name: 'parseEventStream, 200 events', file: 'src/helpers/event-stream.ts',
+    run: (m) => {
+      const bytes = new TextEncoder().encode(events(200));
+      return async () => {
+        const reader = new ReadableStream({ start(c) { for (let at = 0; at < bytes.length; at += 512) c.enqueue(bytes.subarray(at, at + 512)); c.close(); } }).getReader();
+        for await (const event of m.parseEventStream(reader, { maxEventSize: 1 << 20, idleMs: 0 })) void event;
+      };
+    } },
+];
