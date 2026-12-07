@@ -71,6 +71,28 @@ export function isLooseIpv4(host: string): boolean {
     }
 }
 
+/** Node hands the agent the bare host (no brackets around an IPv6 literal); the loopback name check expects them. */
+const hostOf = (options: any): string => String(options.host ?? 'localhost').replace(/^\[|\]$/g, '').toLowerCase();
+
+const hasSocketPath = (options: any): boolean => options.socketPath !== undefined && options.socketPath !== null;
+
+/** Node's agent fills in servername from the request's Host header when the library sets none: judged too. */
+const isNonCanonical = (options: any, host: string): boolean =>
+    isLooseIpv4(host) || isLooseIpv4(typeof options.servername === 'string' ? options.servername.toLowerCase() : '');
+
+/** Why this connection must not be opened, before any address is resolved; `undefined` when nothing stops it. */
+function refuseTarget(options: any, plainHttp: boolean): Error | undefined {
+    if (hasSocketPath(options)) return new TypeError("UltraTon: A secure agent never connects to a socket path ('socketPath').");
+    const host = hostOf(options);
+    if (isNonCanonical(options, host)) {
+        return new SecureHttpError('UltraTon: A secure agent refuses an IP address in a non-canonical form; write it as a dotted-decimal IPv4.', { code: 'ERR_ULTRATON_NON_CANONICAL_IP' });
+    }
+    if (plainHttp && !isLoopbackHost(isIP(host) === 6 ? `[${host}]` : host)) {
+        return new SecureHttpError('UltraTon: Plain http is only allowed for loopback hosts; use https.', { code: 'ERR_ULTRATON_PLAIN_HTTP' });
+    }
+    return undefined;
+}
+
 /**
  * Resolves and validates the target, then opens the socket through `connect` (the agent's own net/tls connect) with a
  * lookup pinned to the validated addresses. Everything the calling library passed that could point the socket
@@ -78,20 +100,9 @@ export function isLooseIpv4(host: string): boolean {
  * `socketPath` is refused.
  */
 function secureConnect(connect: Connect, options: any, callback: Callback, policy: ReservedIpPolicy, plainHttp: boolean): void {
-    if (options.socketPath !== undefined && options.socketPath !== null) {
-        return callback(new TypeError("UltraTon: A secure agent never connects to a socket path ('socketPath')."), noSocket);
-    }
-    // Node hands the agent the bare host (no brackets around an IPv6 literal); the loopback name check expects them.
-    const host = String(options.host ?? 'localhost').replace(/^\[|\]$/g, '').toLowerCase();
-    // Node's agent fills in servername from the request's Host header when the library sets none: judged too.
-    const servername = typeof options.servername === 'string' ? options.servername.toLowerCase() : '';
-    if (isLooseIpv4(host) || isLooseIpv4(servername)) {
-        return callback(new SecureHttpError('UltraTon: A secure agent refuses an IP address in a non-canonical form; write it as a dotted-decimal IPv4.', { code: 'ERR_ULTRATON_NON_CANONICAL_IP' }), noSocket);
-    }
-    if (plainHttp && !isLoopbackHost(isIP(host) === 6 ? `[${host}]` : host)) {
-        return callback(new SecureHttpError('UltraTon: Plain http is only allowed for loopback hosts; use https.', { code: 'ERR_ULTRATON_PLAIN_HTTP' }), noSocket);
-    }
-    resolveAndPinAll(host, policy, plainHttp).then(addresses => {
+    const refusal = refuseTarget(options, plainHttp);
+    if (refusal) return callback(refusal, noSocket);
+    resolveAndPinAll(hostOf(options), policy, plainHttp).then(addresses => {
         let socket: Duplex;
         try {
             const { socket: _socket, fd: _fd, handle: _handle, ...own } = options;
