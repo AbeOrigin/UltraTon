@@ -125,7 +125,8 @@ function isFollowed(state: HopState, res: IncomingMessage): boolean {
  * a stalled or endless source must not hold it, so the request is ended here.
  */
 const stopUpload = (req: ClientRequest, body: Buffer | StreamedBody | undefined): void => {
-    if (body instanceof StreamedBody && !req.writableFinished) req.destroy();
+    // Any body: a server that answers early and never reads a buffered upload must not pin the socket either.
+    if (body !== undefined && !req.writableFinished) req.destroy();
 };
 
 const tunnelSignalOf = (hop: AbortController | undefined, signal: AbortSignal | undefined): AbortSignal | undefined =>
