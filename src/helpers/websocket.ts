@@ -38,9 +38,11 @@ export class FrameError extends Error {
 
 const protocolError = (message: string) => new FrameError(1002, message);
 
+const inRange = (code: number, low: number, high: number): boolean => code >= low && code <= high;
+
 /** Close codes a peer may send (RFC 6455 7.4, and the IANA registry up to 1014); 1004-1006 and 1015 never go on the wire. */
 export function isValidCloseCode(code: number): boolean {
-    return (code >= 1000 && code <= 1014 && code !== 1004 && code !== 1005 && code !== 1006) || (code >= 3000 && code <= 4999);
+    return (inRange(code, 1000, 1014) && code !== 1004 && code !== 1005 && code !== 1006) || inRange(code, 3000, 4999);
 }
 
 /**
@@ -80,43 +82,54 @@ export class FrameParser {
     push(chunk: Uint8Array): Incoming[] {
         const out: Incoming[] = [];
         let at = 0;
-        for (;;) {
-            if (!this.#inFrame) {
-                if (at >= chunk.length) break;
-                at = this.#readHeader(chunk, at);
-                if (!this.#inFrame) break;
-            }
-            const take = Math.min(this.#remaining, chunk.length - at);
-            if (take > 0) {
-                const bytes = chunk.subarray(at, at + take);
-                if (this.#control) {
-                    this.#control.set(bytes, this.#controlHave);
-                    this.#controlHave += take;
-                } else {
-                    this.#message.append(bytes);
-                }
-                at += take;
-                this.#remaining -= take;
-            }
-            if (this.#remaining > 0) break;
-            this.#inFrame = false;
-            this.#frames++;
-            const done = this.#finishFrame();
-            if (done) out.push(done);
-        }
+        while (at >= 0) at = this.#step(chunk, at, out);
         return out;
+    }
+
+    /** Reads on from `at`: the offset to go on from, or -1 once `chunk` has no more to give. */
+    #step(chunk: Uint8Array, at: number, out: Incoming[]): number {
+        if (!this.#inFrame) {
+            if (at >= chunk.length) return -1;
+            at = this.#readHeader(chunk, at);
+            if (!this.#inFrame) return -1;
+        }
+        at = this.#readPayload(chunk, at);
+        if (this.#remaining > 0) return -1;
+        this.#inFrame = false;
+        this.#frames++;
+        const done = this.#finishFrame();
+        if (done) out.push(done);
+        return at;
+    }
+
+    #readPayload(chunk: Uint8Array, at: number): number {
+        const take = Math.min(this.#remaining, chunk.length - at);
+        if (take <= 0) return at;
+        const bytes = chunk.subarray(at, at + take);
+        if (this.#control) {
+            this.#control.set(bytes, this.#controlHave);
+            this.#controlHave += take;
+        } else {
+            this.#message.append(bytes);
+        }
+        this.#remaining -= take;
+        return at + take;
     }
 
     #readHeader(chunk: Uint8Array, at: number): number {
         while (at < chunk.length) {
             this.#header[this.#headerHave++] = chunk[at++];
-            if (this.#headerHave === 2) this.#checkFirstBytes();
-            if (this.#headerHave >= 2 && this.#headerHave === headerLength(this.#header[1])) {
-                this.#startFrame();
-                return at;
-            }
+            if (!this.#headerDone()) continue;
+            this.#startFrame();
+            return at;
         }
         return at;
+    }
+
+    /** The byte just read may complete the header, or rule the frame out from its first two bytes. */
+    #headerDone(): boolean {
+        if (this.#headerHave === 2) this.#checkFirstBytes();
+        return this.#headerHave >= 2 && this.#headerHave === headerLength(this.#header[1]);
     }
 
     /** What the first two bytes alone can rule out. */
@@ -127,56 +140,66 @@ export class FrameParser {
         const opcode = b0 & 0x0f;
         const fin = (b0 & 0x80) !== 0;
         if (b1 & 0x80) throw protocolError('the server masked a frame');
-        if (opcode >= 0x8) {
-            if (opcode > Opcode.Pong) throw protocolError('a reserved opcode');
-            if (!fin) throw protocolError('a fragmented control frame');
-            if ((b1 & 0x7f) > 125) throw protocolError('a control frame longer than 125 bytes');
-        } else if (opcode === Opcode.Continuation) {
-            if (this.#messageOpcode === 0) throw protocolError('a continuation frame with no message to continue');
-        } else if (opcode === Opcode.Text || opcode === Opcode.Binary) {
-            if (this.#messageOpcode !== 0) throw protocolError('a new message before the previous one ended');
-        } else {
-            throw protocolError('a reserved opcode');
-        }
+        this.#checkOpcode(opcode, fin, b1);
         this.#fin = fin;
         this.#opcode = opcode;
     }
 
+    #checkOpcode(opcode: number, fin: boolean, b1: number): void {
+        if (opcode >= 0x8) return checkControl(opcode, fin, b1);
+        if (opcode > Opcode.Binary) throw protocolError('a reserved opcode');
+        // A continuation needs a message to continue, and a new message needs none open.
+        const continuing = opcode === Opcode.Continuation;
+        if (continuing === (this.#messageOpcode !== 0)) return;
+        throw protocolError(continuing ? 'a continuation frame with no message to continue' : 'a new message before the previous one ended');
+    }
+
     #startFrame(): void {
-        const len7 = this.#header[1] & 0x7f;
-        let length: number;
-        if (len7 === 126) {
-            length = this.#header.readUInt16BE(2);
-        } else if (len7 === 127) {
-            const high = this.#header.readUInt32BE(2);
-            if (high & 0x80000000) throw protocolError('a 64-bit length with the most significant bit set');
-            // Inexact only above 2^53, which is past any maxMessageSize: the comparison below still holds.
-            length = high * 0x1_0000_0000 + this.#header.readUInt32BE(6);
-        } else {
-            length = len7;
-        }
+        const length = this.#payloadLength();
         this.#headerHave = 0;
-        if (this.#opcode >= 0x8) {
-            this.#control = Buffer.allocUnsafe(length);
-            this.#controlHave = 0;
-        } else {
-            if (this.#message.length + length > this.#maxMessageSize) throw new FrameError(1009, 'a message over maxMessageSize');
-            this.#control = undefined;
-            if (this.#opcode !== Opcode.Continuation) this.#messageOpcode = this.#opcode;
-        }
+        if (this.#opcode >= 0x8) this.#beginControl(length);
+        else this.#beginMessage(length);
         this.#remaining = length;
         this.#inFrame = true;
     }
 
+    /** The payload length the header announces, in its 7-bit, 16-bit or 64-bit form. */
+    #payloadLength(): number {
+        const len7 = this.#header[1] & 0x7f;
+        if (len7 === 126) return this.#header.readUInt16BE(2);
+        if (len7 !== 127) return len7;
+        const high = this.#header.readUInt32BE(2);
+        if (high & 0x80000000) throw protocolError('a 64-bit length with the most significant bit set');
+        // Inexact only above 2^53, which is past any maxMessageSize: the comparison below still holds.
+        return high * 0x1_0000_0000 + this.#header.readUInt32BE(6);
+    }
+
+    #beginControl(length: number): void {
+        this.#control = Buffer.allocUnsafe(length);
+        this.#controlHave = 0;
+    }
+
+    #beginMessage(length: number): void {
+        if (this.#message.length + length > this.#maxMessageSize) throw new FrameError(1009, 'a message over maxMessageSize');
+        this.#control = undefined;
+        if (this.#opcode !== Opcode.Continuation) this.#messageOpcode = this.#opcode;
+    }
+
     #finishFrame(): Incoming | undefined {
         const control = this.#control;
-        if (control) {
-            this.#control = undefined;
-            if (this.#opcode === Opcode.Ping) return { kind: 'ping', payload: control };
-            if (this.#opcode === Opcode.Pong) return { kind: 'pong', payload: control };
-            return readClose(control);
-        }
+        if (control) return this.#finishControl(control);
         if (!this.#fin) return undefined;
+        return this.#finishMessage();
+    }
+
+    #finishControl(control: Buffer): Incoming {
+        this.#control = undefined;
+        if (this.#opcode === Opcode.Ping) return { kind: 'ping', payload: control };
+        if (this.#opcode === Opcode.Pong) return { kind: 'pong', payload: control };
+        return readClose(control);
+    }
+
+    #finishMessage(): Incoming {
         const opcode = this.#messageOpcode;
         this.#messageOpcode = 0;
         const bytes = this.#message.take(EMPTY);
@@ -188,6 +211,33 @@ export class FrameParser {
 
 const EMPTY = new Uint8Array(0);
 
+/** What `send()` puts on the wire, or the TypeError for what it cannot. */
+function sendableOf(data: unknown): { opcode: Opcode; payload: Uint8Array } | TypeError {
+    if (typeof data === 'string') return { opcode: Opcode.Text, payload: Buffer.from(data, 'utf8') };
+    if (data instanceof Uint8Array) return { opcode: Opcode.Binary, payload: data };
+    const received = data === null ? 'null' : typeof data;
+    return new TypeError(`UltraTon: Expected send() to get a string or a Uint8Array, received ${received}.`);
+}
+
+const isAppCloseCode = (code: number): boolean => Number.isInteger(code) && code >= 3000 && code <= 4999;
+
+/** What is wrong with the arguments of `close()`, if anything. */
+function closeArgsError(code: number, reason: unknown): TypeError | undefined {
+    if (code !== 1000 && !isAppCloseCode(code)) {
+        return new TypeError(`UltraTon: Expected the close code to be 1000 or an integer from 3000 to 4999, received ${String(code)}.`);
+    }
+    if (typeof reason !== 'string' || Buffer.byteLength(reason) > 123) {
+        return new TypeError('UltraTon: Expected the close reason to be a string of at most 123 bytes of UTF-8.');
+    }
+    return undefined;
+}
+
+/** A control frame's first two bytes: only a known opcode, whole, and short. */
+function checkControl(opcode: number, fin: boolean, b1: number): void {
+    if (opcode > Opcode.Pong) throw protocolError('a reserved opcode');
+    if (!fin) throw protocolError('a fragmented control frame');
+    if ((b1 & 0x7f) > 125) throw protocolError('a control frame longer than 125 bytes');
+}
 /** Bytes of a server frame's header, from its second byte (a server frame is never masked: checked before this is used). */
 function headerLength(b1: number): number {
     const len7 = b1 & 0x7f;
@@ -251,18 +301,24 @@ export function upgradeRequest(protocols: readonly string[]): { key: string; hea
  *   `Sec-WebSocket-Accept`, any extension (none is offered), or a subprotocol that was not offered.
  */
 export function acceptedProtocol(headers: IncomingHttpHeaders, key: string, protocols: readonly string[]): string {
-    const value = (name: string): string | undefined => {
-        const raw = headers[name];
-        return Array.isArray(raw) ? raw.join(', ') : raw;
-    };
-    if (value('upgrade')?.trim().toLowerCase() !== 'websocket') throw wsHandshake('no Upgrade: websocket');
-    if (!value('connection')?.split(',').some(token => token.trim().toLowerCase() === 'upgrade')) throw wsHandshake('no Connection: upgrade');
+    assertUpgraded(headers);
     const expected = createHash('sha1').update(key + ACCEPT_GUID).digest('base64');
-    if (value('sec-websocket-accept')?.trim() !== expected) throw wsHandshake('a wrong Sec-WebSocket-Accept');
+    if (headerText(headers, 'sec-websocket-accept')?.trim() !== expected) throw wsHandshake('a wrong Sec-WebSocket-Accept');
     if (headers['sec-websocket-extensions'] !== undefined) throw wsHandshake('an extension the client did not offer');
-    const chosen = value('sec-websocket-protocol')?.trim() ?? '';
+    const chosen = headerText(headers, 'sec-websocket-protocol')?.trim() ?? '';
     if (chosen !== '' && !protocols.includes(chosen)) throw wsHandshake('a subprotocol the client did not offer');
     return chosen;
+}
+
+function headerText(headers: IncomingHttpHeaders, name: string): string | undefined {
+    const raw = headers[name];
+    return Array.isArray(raw) ? raw.join(', ') : raw;
+}
+
+/** The 101 must say `Upgrade: websocket` and `Connection: upgrade`. */
+function assertUpgraded(headers: IncomingHttpHeaders): void {
+    if (headerText(headers, 'upgrade')?.trim().toLowerCase() !== 'websocket') throw wsHandshake('no Upgrade: websocket');
+    if (!headerText(headers, 'connection')?.split(',').some(token => token.trim().toLowerCase() === 'upgrade')) throw wsHandshake('no Connection: upgrade');
 }
 
 // Masks come from the CSPRNG, 4 bytes per frame, drawn from a pool so a busy sender does not make a call per frame.
@@ -341,26 +397,36 @@ export class WebSocketConnection implements UltraTonWebSocket {
         net.setTimeout?.(0);
         net.setNoDelay?.(true);
         this.#closed = socket.closed ? Promise.resolve() : new Promise(resolve => socket.once('close', resolve));
+        this.#listen(socket);
+        this.#watchAbort(settings.signal);
+        if (head.length > 0) this.#feed(head);
+    }
+
+    #listen(socket: Duplex): void {
         socket.on('readable', () => this.#wakeAll());
-        socket.on('drain', () => {
-            const pong = this.#pendingPong;
-            this.#pendingPong = undefined;
-            if (pong && this.#state === 'open') socket.write(encodeFrame(Opcode.Pong, pong, nextMask()));
-        });
+        socket.on('drain', () => this.#onDrain());
         // A reset during the close handshake is how some servers end it: only an open connection fails.
-        socket.on('error', (err: Error) => {
-            if (this.#state === 'open' && this.#failure === undefined) this.#failure = toNetworkError(err);
-            this.#wakeAll();
-        });
+        socket.on('error', (err: Error) => this.#onSocketError(err));
         socket.once('close', () => this.#onSocketClose());
         if (socket.closed) queueMicrotask(() => this.#onSocketClose());
-        const signal = settings.signal;
-        if (signal) {
-            this.#onAbort = () => this.destroy(signal.reason);
-            if (signal.aborted) this.#onAbort();
-            else signal.addEventListener('abort', this.#onAbort, { once: true });
-        }
-        if (head.length > 0) this.#feed(head);
+    }
+
+    #onDrain(): void {
+        const pong = this.#pendingPong;
+        this.#pendingPong = undefined;
+        if (pong && this.#state === 'open') this.#socket.write(encodeFrame(Opcode.Pong, pong, nextMask()));
+    }
+
+    #onSocketError(err: Error): void {
+        if (this.#state === 'open' && this.#failure === undefined) this.#failure = toNetworkError(err);
+        this.#wakeAll();
+    }
+
+    #watchAbort(signal: AbortSignal | undefined): void {
+        if (!signal) return;
+        this.#onAbort = () => this.destroy(signal.reason);
+        if (signal.aborted) this.#onAbort();
+        else signal.addEventListener('abort', this.#onAbort, { once: true });
     }
 
     get closeCode(): number | undefined {
@@ -379,31 +445,17 @@ export class WebSocketConnection implements UltraTonWebSocket {
     }
 
     send(data: string | Uint8Array): Promise<void> {
-        let opcode: Opcode;
-        let payload: Uint8Array;
-        if (typeof data === 'string') {
-            opcode = Opcode.Text;
-            payload = Buffer.from(data, 'utf8');
-        } else if (data instanceof Uint8Array) {
-            opcode = Opcode.Binary;
-            payload = data;
-        } else {
-            const received = data === null ? 'null' : typeof data;
-            return Promise.reject(new TypeError(`UltraTon: Expected send() to get a string or a Uint8Array, received ${received}.`));
-        }
+        const sendable = sendableOf(data);
+        if (sendable instanceof TypeError) return Promise.reject(sendable);
         if (this.#failure !== undefined) return Promise.reject(this.#failure);
         if (this.#state !== 'open') return Promise.reject(wsClosed());
         if (this.#socket.writableLength > WS_MAX_BUFFERED_BYTES) return Promise.reject(wsSendBuffer(WS_MAX_BUFFERED_BYTES));
-        return this.#write(encodeFrame(opcode, payload, nextMask()));
+        return this.#write(encodeFrame(sendable.opcode, sendable.payload, nextMask()));
     }
 
     close(code = 1000, reason = ''): Promise<void> {
-        if (code !== 1000 && !(Number.isInteger(code) && code >= 3000 && code <= 4999)) {
-            return Promise.reject(new TypeError(`UltraTon: Expected the close code to be 1000 or an integer from 3000 to 4999, received ${String(code)}.`));
-        }
-        if (typeof reason !== 'string' || Buffer.byteLength(reason) > 123) {
-            return Promise.reject(new TypeError('UltraTon: Expected the close reason to be a string of at most 123 bytes of UTF-8.'));
-        }
+        const invalid = closeArgsError(code, reason);
+        if (invalid) return Promise.reject(invalid);
         return (this.#closing ??= this.#close(code, reason));
     }
 
@@ -445,50 +497,71 @@ export class WebSocketConnection implements UltraTonWebSocket {
     }
 
     async #close(code: number, reason: string): Promise<void> {
-        if (this.#state === 'open' && this.#failure === undefined && !this.#socketClosed) {
-            this.#writeClose(code, reason);
-            this.#state = 'closing';
-            this.#armCloseTimer();
-            // A loop waiting for a message ends.
-            this.#wakeAll();
-            // Read until the server's close frame (messages are dropped) or the end of the connection; the close timer
-            // bounds both.
-            while (this.#state === 'closing' && !this.#socketClosed) {
-                const chunk = this.#socket.read() as Buffer | null;
-                if (chunk !== null) this.#feed(chunk);
-                else await this.#wait();
-            }
+        const began = this.#beginClose(code, reason);
+        // Read until the server's close frame (messages are dropped) or the end of the connection; the close timer
+        // bounds both.
+        while (began && this.#state === 'closing' && !this.#socketClosed) {
+            if (this.#feedNext()) continue;
+            await this.#wait();
         }
         // The socket ends on its own now (the server's turn), or is destroyed by the close timer.
         await this.#closed;
     }
 
+    /** Sends the close frame of an open connection; `false` when there is nothing to hand-shake (already closing, failed or gone). */
+    #beginClose(code: number, reason: string): boolean {
+        if (this.#state !== 'open' || this.#failure !== undefined || this.#socketClosed) return false;
+        this.#writeClose(code, reason);
+        this.#state = 'closing';
+        this.#armCloseTimer();
+        // A loop waiting for a message ends.
+        this.#wakeAll();
+        return true;
+    }
+
+    /** Feeds what the socket has now; `false` when it has nothing. */
+    #feedNext(): boolean {
+        const chunk = this.#socket.read() as Buffer | null;
+        if (chunk === null) return false;
+        this.#feed(chunk);
+        return true;
+    }
+
     #feed(chunk: Buffer): void {
-        let items: Incoming[];
         const framesBefore = this.#parser.frames;
-        try {
-            items = this.#parser.push(chunk);
-        } catch (err: unknown) {
-            if (!(err instanceof FrameError)) throw err;
-            this.#fail(err.closeCode === 1009 ? wsMessageTooLarge(this.#settings.maxMessageSize) : wsProtocol(err.message), err.closeCode);
-            return;
-        }
+        const items = this.#parse(chunk);
+        if (items === undefined) return;
         // Any complete frame is the server being there, a fragment of a message not complete yet included.
         if (this.#parser.frames !== framesBefore) {
             this.#lastFrameAt = performance.now();
             this.#pingSentAt = undefined;
         }
         for (const item of items) {
-            if (item.kind === 'message') {
-                if (this.#state === 'open') this.#messages.push(item.data);
-            } else if (item.kind === 'ping') {
-                this.#pong(item.payload);
-            } else if (item.kind === 'close') {
-                // Nothing after a close frame is read.
-                this.#serverClosed(item.code, item.reason);
-                return;
-            }
+            if (this.#handle(item)) return;
         }
+    }
+
+    /** What the parser read of `chunk`; a violation by the server fails the connection and answers `undefined`. */
+    #parse(chunk: Buffer): Incoming[] | undefined {
+        try {
+            return this.#parser.push(chunk);
+        } catch (err: unknown) {
+            if (!(err instanceof FrameError)) throw err;
+            this.#fail(err.closeCode === 1009 ? wsMessageTooLarge(this.#settings.maxMessageSize) : wsProtocol(err.message), err.closeCode);
+            return undefined;
+        }
+    }
+
+    /** `true` once nothing after `item` is to be read: the server closed. */
+    #handle(item: Incoming): boolean {
+        if (item.kind === 'close') {
+            // Nothing after a close frame is read.
+            this.#serverClosed(item.code, item.reason);
+            return true;
+        }
+        if (item.kind === 'ping') this.#pong(item.payload);
+        else if (item.kind === 'message' && this.#state === 'open') this.#messages.push(item.data);
+        return false;
     }
 
     #serverClosed(code: number, reason: string): void {
@@ -538,10 +611,14 @@ export class WebSocketConnection implements UltraTonWebSocket {
         // Ended without a close frame: never a clean end.
         if (this.#state === 'open' && this.#failure === undefined) this.#failure = incompleteResponse();
         this.#state = 'closed';
-        for (const fail of this.#pendingWrites) fail(this.#failure ?? wsClosed());
-        this.#pendingWrites.clear();
+        this.#failPendingWrites();
         this.#wakeAll();
         this.#settings.onClosed();
+    }
+
+    #failPendingWrites(): void {
+        for (const fail of this.#pendingWrites) fail(this.#failure ?? wsClosed());
+        this.#pendingWrites.clear();
     }
 
     #writeClose(code: number | undefined, reason: string): void {
@@ -607,26 +684,32 @@ export class WebSocketConnection implements UltraTonWebSocket {
      */
     #armIdle(): void {
         if (this.#state !== 'open' || this.#timer !== undefined) return;
-        const { socketTimeoutMs: timeout, pingIntervalMs: interval } = this.#settings;
         const now = performance.now();
-        let wakeAt: number | undefined;
-        if (interval > 0 && this.#pingSentAt === undefined) {
-            const pingAt = this.#lastFrameAt + interval;
-            if (pingAt <= now) {
-                this.#socket.write(encodeFrame(Opcode.Ping, EMPTY, nextMask()));
-                this.#pingSentAt = now;
-                if (timeout > 0) wakeAt = now + timeout;
-            } else {
-                wakeAt = pingAt;
-            }
-        } else if (timeout > 0) {
-            const deadline = (this.#pingSentAt ?? this.#lastFrameAt) + timeout;
-            if (deadline <= now) {
-                this.#fail(idleTimeout(timeout));
-                return;
-            }
-            wakeAt = deadline;
-        }
+        const wakeAt = this.#nextWake(now);
         if (wakeAt !== undefined) this.#timer = setTimeout(() => this.#wakeAll(), Math.max(1, Math.ceil(wakeAt - now)));
+    }
+
+    /** When to wake up and look again; `undefined` for never (no limit set, or the connection just failed). */
+    #nextWake(now: number): number | undefined {
+        const { socketTimeoutMs: timeout, pingIntervalMs: interval } = this.#settings;
+        if (interval > 0 && this.#pingSentAt === undefined) return this.#pingWake(now, interval, timeout);
+        if (timeout > 0) return this.#deadlineWake(now, timeout);
+        return undefined;
+    }
+
+    /** Quiet for `interval`: the ping goes out now, and `timeout` is what the server has to answer with any frame. */
+    #pingWake(now: number, interval: number, timeout: number): number | undefined {
+        const pingAt = this.#lastFrameAt + interval;
+        if (pingAt > now) return pingAt;
+        this.#socket.write(encodeFrame(Opcode.Ping, EMPTY, nextMask()));
+        this.#pingSentAt = now;
+        return timeout > 0 ? now + timeout : undefined;
+    }
+
+    #deadlineWake(now: number, timeout: number): number | undefined {
+        const deadline = (this.#pingSentAt ?? this.#lastFrameAt) + timeout;
+        if (deadline > now) return deadline;
+        this.#fail(idleTimeout(timeout));
+        return undefined;
     }
 }

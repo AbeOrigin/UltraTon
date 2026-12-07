@@ -1,4 +1,5 @@
 import channels from 'node:diagnostics_channel';
+import { createHash } from 'node:crypto';
 
 // What `npm run perf:compare` measures: one entry per exported function that a refactor of its file can slow down, with a
 // realistic input. `run(module)` builds the work once and returns the thunk to time (sync or async). An internal function
@@ -50,6 +51,8 @@ function localH2(m, load, path, extra = {}) {
   return async () => { const { engine, url, options } = await (ready ??= start()); return engine.request(url, options); };
 }
 
+const acceptFor = (key) => createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+
 export const CASES = [
   { name: 'nextLink, two links', file: 'src/helpers/link-header.ts', run: (m) => () => m.nextLink(LINK) },
   { name: 'parseSafeUrl', file: 'src/helpers/url-parser.ts', run: (m) => () => m.parseSafeUrl('https://api.example.com/v1/items?x=1') },
@@ -63,6 +66,11 @@ export const CASES = [
   { name: 'Http1Engine.request, one redirect', file: 'src/engines/http1.ts', run: (m) => localEngine(m, '/go', { maxRedirects: 5 }) },
   { name: 'Http2Engine.request, local GET', file: 'src/engines/http2.ts', run: (m, load) => localH2(m, load, '/x') },
   { name: 'Http2Engine.request, one redirect', file: 'src/engines/http2.ts', run: (m, load) => localH2(m, load, '/go', { maxRedirects: 5 }) },
+  { name: 'FrameParser.push, text and ping frames', file: 'src/helpers/websocket.ts',
+    run: (m) => { const text = Buffer.concat([Buffer.from([0x81, 0x0b]), Buffer.from('hello world')]); const ping = Buffer.from([0x89, 0x02, 1, 2]); const bytes = Buffer.concat([text, ping, text, text]); return () => new m.FrameParser(1 << 20).push(bytes); } },
+  { name: 'encodeFrame, 1 KiB text', file: 'src/helpers/websocket.ts', run: (m) => { const payload = Buffer.alloc(1024, 97); const mask = Buffer.from([1, 2, 3, 4]); return () => m.encodeFrame(m.Opcode.Text, payload, mask); } },
+  { name: 'acceptedProtocol', file: 'src/helpers/websocket.ts',
+    run: (m) => { const { key, headers } = m.upgradeRequest(['chat']); const accept = acceptFor(key); return () => m.acceptedProtocol({ upgrade: 'websocket', connection: 'Upgrade', 'sec-websocket-accept': accept, 'sec-websocket-protocol': 'chat' }, key, ['chat']); } },
   { name: 'authSchemes, three challenges', file: 'src/proxy/tunnel.ts',
     run: (m) => { const headers = ['Proxy-Authenticate: NTLM', 'Proxy-Authenticate: Negotiate', 'Proxy-Authenticate: Basic realm="corp, intranet", Digest nonce="abc"', 'Content-Length: 0'].join('\r\n'); return () => m.authSchemes(headers); } },
   { name: 'ipv6Bytes, compressed', file: 'src/proxy/tunnel.ts', run: (m) => () => m.ipv6Bytes('2001:db8::8a2e:370:7334') },
