@@ -274,23 +274,36 @@ document.querySelectorAll('a[href^="#"]').forEach(anchor => {
             .map(([part, text]) => { const p = document.createElement('p'); p.className = `sim-result-${part}`; p.textContent = text; return p; }));
     }
 
+    // The index of the check where the scenario fails in this direction, or -1.
+    const failIndex = (s, dir) => (s.fail && s.fail[0] === dir ? s.fail[1] : -1);
+
+    // A check that fails: the rest of its direction (and, going out, the whole way back) is skipped and the packet is blocked.
+    function failCheck(dir, i, li) {
+        li.className = 'sim-check is-fail';
+        checks[dir].slice(i + 1).forEach(next => { next.className = 'sim-check is-skip'; });
+        if (dir === 'out') checks.in.forEach(next => { next.className = 'sim-check is-skip'; });
+        shield.classList.replace('is-checking', 'is-blocked');
+        packet.classList.add('is-blocked');
+    }
+
+    // One check of a direction; false when the scenario fails at it.
+    async function check(s, dir, i, li, id) {
+        li.className = 'sim-check is-checking';
+        if (dir === 'out' && i === 3 && s.dns) wire.textContent = s.dns;
+        await sleep(CHECK, id);
+        if (i === failIndex(s, dir)) {
+            failCheck(dir, i, li);
+            return false;
+        }
+        li.className = 'sim-check is-pass';
+        return true;
+    }
+
     // Runs one direction's checks; returns false when the scenario fails at one of them.
     async function inspect(s, dir, id) {
         shield.classList.add('is-checking');
-        const failAt = s.fail && s.fail[0] === dir ? s.fail[1] : -1;
         for (const [i, li] of checks[dir].entries()) {
-            li.className = 'sim-check is-checking';
-            if (dir === 'out' && i === 3 && s.dns) wire.textContent = s.dns;
-            await sleep(CHECK, id);
-            if (i === failAt) {
-                li.className = 'sim-check is-fail';
-                checks[dir].slice(i + 1).forEach(next => { next.className = 'sim-check is-skip'; });
-                if (dir === 'out') checks.in.forEach(next => { next.className = 'sim-check is-skip'; });
-                shield.classList.replace('is-checking', 'is-blocked');
-                packet.classList.add('is-blocked');
-                return false;
-            }
-            li.className = 'sim-check is-pass';
+            if (!(await check(s, dir, i, li, id))) return false;
         }
         shield.classList.remove('is-checking');
         return true;
@@ -337,18 +350,29 @@ document.querySelectorAll('a[href^="#"]').forEach(anchor => {
         }
     }
 
+    // One scenario and the pause after it, then on to the next; false when another run replaced it.
+    async function playNext() {
+        const id = await play(current);
+        if (id === null) return false;
+        await sleep(HOLD, id);
+        current = (current + 1) % SCENARIOS.length;
+        return true;
+    }
+
+    // Scenario after scenario while the section is in view and auto is on; a replaced run ends quietly.
+    async function playWhileVisible() {
+        try {
+            while (auto && visible) if (!(await playNext())) return;
+        } catch (e) {
+            if (e !== STOP) throw e;
+        }
+    }
+
     async function loop() {
         if (looping) return;
         looping = true;
         try {
-            while (auto && visible) {
-                const id = await play(current);
-                if (id === null) return;
-                await sleep(HOLD, id);
-                current = (current + 1) % SCENARIOS.length;
-            }
-        } catch (e) {
-            if (e !== STOP) throw e;
+            await playWhileVisible();
         } finally {
             looping = false;
         }
