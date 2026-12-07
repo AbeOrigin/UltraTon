@@ -39,7 +39,7 @@ import {
 } from "../helpers/request-options.ts";
 import { parseSafeUrl } from "../helpers/url-parser.ts";
 import { BodyReader, createBodyStream } from "../helpers/body-reader.ts";
-import { frameBody, isSinkClosed, limitRequestBody, StreamedBody } from "../helpers/request-body.ts";
+import { byteLengthOf, frameBody, isSinkClosed, limitRequestBody, plainBytes, StreamedBody } from "../helpers/request-body.ts";
 import { followRedirect } from "../helpers/redirect-headers.ts";
 import type { HopTimings, TimingsCollector } from "../helpers/diagnostics.ts";
 
@@ -135,7 +135,7 @@ const isReplayable = (body: Buffer | StreamedBody | undefined, status: number): 
 
 /** node ends the stream by itself for GET, HEAD and DELETE: keep it open when there is a body to write. */
 const hasBody = (body: Buffer | StreamedBody | undefined): boolean =>
-  body instanceof StreamedBody || (body !== undefined && body.length > 0);
+  body instanceof StreamedBody || (body !== undefined && byteLengthOf(body) > 0);
 
 /**
  * One stream of a hop, from its opening to the response (or the failure) that settles the promise. It owns the stream, the
@@ -505,7 +505,8 @@ class StreamRun<T> {
   #send(): void {
     const { body } = this.#a;
     if (body instanceof StreamedBody) return this.#pump(body);
-    this.#writeFrom(body, 0);
+    // A plain view: its length and slices are the bytes', whatever properties the caller's Buffer has.
+    this.#writeFrom(body && plainBytes(body), 0);
   }
 
   // Written one chunk at a time, each acknowledged write counting as activity: a large upload that is slower than

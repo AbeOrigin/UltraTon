@@ -4,6 +4,7 @@ import type { IncomingHttpHeaders } from 'node:http';
 import type { Duplex } from 'node:stream';
 import { performance } from 'node:perf_hooks';
 import { LineBuffer } from './event-stream.ts';
+import { printable } from './request-options.ts';
 import { incompleteResponse, responseHeaders } from './response.ts';
 import { idleTimeout, toNetworkError, wsClosed, wsHandshake, wsMessageTooLarge, wsProtocol, wsSendBuffer } from '../errors.ts';
 import { WS_MAX_BUFFERED_BYTES } from '../constants.ts';
@@ -29,6 +30,8 @@ export type Incoming =
 /** A violation by the server, with the close code to fail the connection with (1002, 1007 or 1009). The message is fixed text, never server data. */
 export class FrameError extends Error {
     readonly closeCode: number;
+    /** What the chunk held complete before the violation, in order: handed on before the connection fails. */
+    items: readonly Incoming[] = [];
 
     constructor(closeCode: number, message: string) {
         super(message);
@@ -68,6 +71,8 @@ export class FrameParser {
     #messageOpcode = 0;
     #frames = 0;
     #message = new LineBuffer();
+    /** A close frame was read: nothing after it is (RFC 6455 5.5.1), so no byte a server adds can fail a clean close. */
+    #closed = false;
 
     constructor(maxMessageSize: number) {
         this.#maxMessageSize = maxMessageSize;
@@ -78,12 +83,26 @@ export class FrameParser {
         return this.#frames;
     }
 
-    /** Feeds bytes; returns what is complete so far, in order. Throws a FrameError on the first violation. */
+    /**
+     * Feeds bytes; returns what is complete so far, in order, up to and including a close frame (nothing after it is
+     * read, in this chunk or a later one). Throws a FrameError on the first violation, with what was complete before
+     * it in `items`.
+     */
     push(chunk: Uint8Array): Incoming[] {
         const out: Incoming[] = [];
-        let at = 0;
-        while (at >= 0) at = this.#step(chunk, at, out);
+        try {
+            this.#readAll(chunk, out);
+        } catch (err: unknown) {
+            if (!(err instanceof FrameError)) throw err;
+            err.items = out;
+            throw err;
+        }
         return out;
+    }
+
+    #readAll(chunk: Uint8Array, out: Incoming[]): void {
+        let at = 0;
+        while (at >= 0 && !this.#closed) at = this.#step(chunk, at, out);
     }
 
     /** Reads on from `at`: the offset to go on from, or -1 once `chunk` has no more to give. */
@@ -196,7 +215,9 @@ export class FrameParser {
         this.#control = undefined;
         if (this.#opcode === Opcode.Ping) return { kind: 'ping', payload: control };
         if (this.#opcode === Opcode.Pong) return { kind: 'pong', payload: control };
-        return readClose(control);
+        const close = readClose(control);
+        this.#closed = true;
+        return close;
     }
 
     #finishMessage(): Incoming {
@@ -224,7 +245,7 @@ const isAppCloseCode = (code: number): boolean => Number.isInteger(code) && code
 /** What is wrong with the arguments of `close()`, if anything. */
 function closeArgsError(code: number, reason: unknown): TypeError | undefined {
     if (code !== 1000 && !isAppCloseCode(code)) {
-        return new TypeError(`UltraTon: Expected the close code to be 1000 or an integer from 3000 to 4999, received ${String(code)}.`);
+        return new TypeError(`UltraTon: Expected the close code to be 1000 or an integer from 3000 to 4999, received ${printable(String(code))}.`);
     }
     if (typeof reason !== 'string' || Buffer.byteLength(reason) > 123) {
         return new TypeError('UltraTon: Expected the close reason to be a string of at most 123 bytes of UTF-8.');
@@ -370,6 +391,8 @@ export class WebSocketConnection implements UltraTonWebSocket {
     #closeReason: string | undefined;
     /** Messages read but not handed out: at most what one chunk from the socket held. */
     #messages: (string | Buffer)[] = [];
+    /** After a protocol violation: how many of the queued messages are still read before the failure is thrown. */
+    #deliverable = 0;
     #waiters: (() => void)[] = [];
     /** The idle or ping timer, armed only while someone waits. */
     #timer: NodeJS.Timeout | undefined;
@@ -483,8 +506,7 @@ export class WebSocketConnection implements UltraTonWebSocket {
         // complete frame gets a caller here again, so a server dripping bytes cannot use it.
         this.#lastFrameAt = performance.now();
         for (;;) {
-            if (this.#failure !== undefined) throw this.#failure;
-            const message = this.#messages.shift();
+            const message = this.#takeMessage();
             if (message !== undefined) return { done: false, value: message };
             if (this.#state !== 'open') return { done: true, value: undefined };
             const chunk = this.#socket.read() as Buffer | null;
@@ -494,6 +516,17 @@ export class WebSocketConnection implements UltraTonWebSocket {
             }
             await this.#wait();
         }
+    }
+
+    /**
+     * The next queued message. Once the connection failed, only the messages a protocol violation let through
+     * (#deliverable: those complete before it); then the failure is thrown.
+     */
+    #takeMessage(): string | Buffer | undefined {
+        if (this.#failure === undefined) return this.#messages.shift();
+        if (this.#deliverable === 0) throw this.#failure;
+        this.#deliverable--;
+        return this.#messages.shift();
     }
 
     async #close(code: number, reason: string): Promise<void> {
@@ -529,8 +562,7 @@ export class WebSocketConnection implements UltraTonWebSocket {
 
     #feed(chunk: Buffer): void {
         const framesBefore = this.#parser.frames;
-        const items = this.#parse(chunk);
-        if (items === undefined) return;
+        const { items, violation } = this.#parse(chunk);
         // Any complete frame is the server being there, a fragment of a message not complete yet included.
         if (this.#parser.frames !== framesBefore) {
             this.#lastFrameAt = performance.now();
@@ -539,17 +571,23 @@ export class WebSocketConnection implements UltraTonWebSocket {
         for (const item of items) {
             if (this.#handle(item)) return;
         }
+        if (violation) this.#failFrame(violation);
     }
 
-    /** What the parser read of `chunk`; a violation by the server fails the connection and answers `undefined`. */
-    #parse(chunk: Buffer): Incoming[] | undefined {
+    /** What the parser read of `chunk` and, after a violation by the server, the violation: what came before it still counts. */
+    #parse(chunk: Buffer): { items: readonly Incoming[]; violation?: FrameError } {
         try {
-            return this.#parser.push(chunk);
+            return { items: this.#parser.push(chunk) };
         } catch (err: unknown) {
             if (!(err instanceof FrameError)) throw err;
-            this.#fail(err.closeCode === 1009 ? wsMessageTooLarge(this.#settings.maxMessageSize) : wsProtocol(err.message), err.closeCode);
-            return undefined;
+            return { items: err.items, violation: err };
         }
+    }
+
+    /** Fails the connection for a violation; the messages already queued are still read before the failure. */
+    #failFrame(err: FrameError): void {
+        if (this.#failure === undefined) this.#deliverable = this.#messages.length;
+        this.#fail(err.closeCode === 1009 ? wsMessageTooLarge(this.#settings.maxMessageSize) : wsProtocol(err.message), err.closeCode);
     }
 
     /** `true` once nothing after `item` is to be read: the server closed. */

@@ -1,4 +1,5 @@
 import { absoluteTimeout } from '../errors.ts';
+import { trackWrapper, whenSourceDone } from './body-reader.ts';
 
 /** A call waiting for a slot: `grant` hands it one, `fail` takes it out of the queue with an error. */
 interface Waiter {
@@ -99,12 +100,14 @@ export class OriginLimiter {
 }
 
 /**
- * `body` as a stream that calls `release` once it ends, fails or is cancelled: until then the body holds its
- * connection, so its call holds its slot. Pulled one chunk at a time, as the engines' bodies are.
+ * `body` as a stream that calls `release` once it ends, fails or is cancelled, or once its source is done (the
+ * response arrived whole, or its connection or stream failed), read or not: until then the body holds its connection,
+ * so its call holds its slot. Pulled one chunk at a time, as the engines' bodies are.
  */
 export function releasingBody(body: ReadableStream<Uint8Array>, release: () => void): ReadableStream<Uint8Array> {
+    whenSourceDone(body, release);
     const reader = body.getReader();
-    return new ReadableStream<Uint8Array>({
+    const wrapper = new ReadableStream<Uint8Array>({
         async pull(controller) {
             let next: ReadableStreamReadResult<Uint8Array>;
             try {
@@ -129,4 +132,7 @@ export function releasingBody(body: ReadableStream<Uint8Array>, release: () => v
             }
         },
     }, { highWaterMark: 0 });
+    // A fetch() Response collected unread abandons its body through this (see fetch.ts): the slot comes back with it.
+    trackWrapper(wrapper, body, release);
+    return wrapper;
 }

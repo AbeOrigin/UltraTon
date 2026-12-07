@@ -9,7 +9,7 @@ import { isLoopbackHost } from './helpers/url-parser.ts';
 import { KEEP_ALIVE } from './helpers/keep-alive.ts';
 import { pinnedLookup, resolveAndPinAll, type ReservedIpPolicy } from './security/dns-pinner.ts';
 import type { TlsMaterial } from './types/request-options.types.ts';
-import { IDLE_SOCKET_TIMEOUT_MS, TLS_MIN_VERSION } from './constants.ts';
+import { IDLE_SOCKET_TIMEOUT_MS, OWN_CONNECT_KEYS, TLS_MIN_VERSION, VERIFY_TLS } from './constants.ts';
 
 /** The options of {@link createSecureAgents}. All optional; the defaults are the client's. */
 export interface UltraTonSecureAgentOptions {
@@ -106,7 +106,9 @@ function secureConnect(connect: Connect, options: any, callback: Callback, polic
         let socket: Duplex;
         try {
             const { socket: _socket, fd: _fd, handle: _handle, ...own } = options;
-            socket = connect({ ...own, lookup: pinnedLookup(addresses) });
+            // OWN_CONNECT_KEYS first: every key net/tls.connect reads is then the object's own, never one polluted
+            // on Object.prototype (a `path` to a local pipe, a CA).
+            socket = connect({ ...OWN_CONNECT_KEYS, ...own, lookup: pinnedLookup(addresses) });
         } catch (err: unknown) {
             return callback(err as Error, noSocket);
         }
@@ -120,7 +122,9 @@ function secureConnect(connect: Connect, options: any, callback: Callback, polic
  *
  * Every new socket resolves its host and validates **every** address against `permitReservedIps`, then connects only
  * to those (DNS rebinding blocked); IP literals are judged as themselves; plain `http:` reaches loopback only unless
- * `allowPlainHttp`; TLS is always verified, whatever the request options say. Redirects the library follows open their
+ * `allowPlainHttp`; TLS is always verified, whatever the request options say, against the agents' own `tls.ca` (or
+ * the system roots) with a TLS 1.2 floor: a request-level `ca`, `secureContext`, `pfx`, `secureProtocol`, `ciphers` or
+ * `minVersion` is ignored. Redirects the library follows open their
  * own sockets through the agent, so each hop is checked too. Each pair has its own keep-alive pool.
  *
  * The agents protect the connection only. Body size, timeouts, header validation, `baseUrl` and decompression limits
@@ -137,6 +141,8 @@ function secureConnect(connect: Connect, options: any, callback: Callback, polic
  */
 export function createSecureAgents(options?: UltraTonSecureAgentOptions): UltraTonSecureAgents {
     const { permitReservedIps: policy, tls: tlsMaterial, allowPlainHttp } = resolveSecureAgentOptions(options);
+    // Own key only: a `ca` read through the prototype could be one polluted on Object.prototype.
+    const agentCa = Object.hasOwn(tlsMaterial, 'ca') ? tlsMaterial.ca : undefined;
 
     class SecureHttpAgent extends http.Agent {
         addRequest(req: http.ClientRequest, requestOptions: unknown): void {
@@ -158,16 +164,22 @@ export function createSecureAgents(options?: UltraTonSecureAgentOptions): UltraT
         }
 
         override createConnection(connectOptions: any, callback?: Callback): undefined {
-            // Certificate checks stay on: a library's rejectUnauthorized: false or no-op checkServerIdentity is ignored.
-            // (The agent's own options, minVersion among them, already win over the request's: Node's Agent merges
-            // them last.)
+            // Certificate checks stay on: a library's rejectUnauthorized: false or no-op checkServerIdentity is ignored,
+            // and so is NODE_TLS_REJECT_UNAUTHORIZED=0 (VERIFY_TLS). Trust and the protocol floor are the agent's
+            // alone: the request's secureContext, pfx or secureProtocol (each would bring its own CAs or floor) are
+            // dropped, `ca` is the agent's `tls.ca` (the system roots when unset), the ciphers are Node's defaults and
+            // minVersion is TLS 1.2.
             // The TLS name is the host the socket goes to, as in the client: never a `servername` the library set, nor
             // one Node derived from its Host header, which would check the certificate against a name while the socket
             // goes to another address (the CVE-2026-106069 family). An IP literal gets no SNI and is checked as itself.
             const connect: Connect = opts => super.createConnection({
                 ...opts,
-                rejectUnauthorized: true,
-                checkServerIdentity: tls.checkServerIdentity,
+                secureContext: undefined,
+                pfx: undefined,
+                secureProtocol: undefined,
+                ca: agentCa,
+                ciphers: tls.DEFAULT_CIPHERS,
+                ...VERIFY_TLS,
                 servername: isIP(String(opts.host)) === 0 ? opts.host : undefined,
             }) as Duplex;
             secureConnect(connect, connectOptions, callback!, policy, false);

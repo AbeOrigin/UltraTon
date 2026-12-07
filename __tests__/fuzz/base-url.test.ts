@@ -16,11 +16,14 @@ const PIECES = [
     '%2e', '%2E', '%2e%2e', '%252e', '%25252e', '%2f', '%2F', '%252f', '%5c', '%5C', '%255c', '%3b', '%3f', '%23',
     '%00', '%20', '%c0%ae', '%c0%af', '%e0%80%ae', '%u002e', '%c2%a0', '%e2%88%95', '∕', '⧵', '．', '／',
     '%ef%bc%8e', '‥', '%e2%80%a5',
+    // Best-fit separators (Windows ANSI code pages) and IIS's %u, plain and encoded.
+    '⁄', '∖', '¥', '₩', '´', '%e2%81%84', '%25e2%2581%2584', '%c2%a5', '%25u002e', '%25u002f', '%u005c',
 ];
 
 /**
  * Whether `path` (absolute, as sent) escapes `/v1/` for a lenient server: percent-decoded until stable (a run that is
- * not UTF-8 counts as an escape: such a server may read it as anything), NFKC, every slash look-alike a separator,
+ * not UTF-8 counts as an escape: such a server may read it as anything), IIS's %uXXXX decoded too, the best-fit
+ * characters of Windows code pages read as '/', NFKC, every slash look-alike a separator,
  * each segment cut at ';', '?' or '#', and a segment of only dots and trailing junk read as '..' (IIS trims trailing
  * dots and spaces). A last segment of three or more dots is a file name, as UltraTon deliberately allows.
  */
@@ -30,11 +33,12 @@ function escapesBase(path: string): boolean {
     for (let pass = 0; pass < 8; pass++) {
         let next: string;
         try {
-            next = text.replace(/(?:%[0-9A-Fa-f]{2})+/g, run => new TextDecoder('utf-8', { fatal: true }).decode(Buffer.from(run.replace(/%/g, ''), 'hex')));
+            next = text.replace(/%u([0-9A-Fa-f]{4})/g, (_, hex: string) => String.fromCharCode(parseInt(hex, 16)));
+            next = next.replace(/(?:%[0-9A-Fa-f]{2})+/g, run => new TextDecoder('utf-8', { fatal: true }).decode(Buffer.from(run.replace(/%/g, ''), 'hex')));
         } catch {
             return true;
         }
-        next = next.normalize('NFKC');
+        next = next.replace(/[⁄∖¥₩´]/g, '/').normalize('NFKC');
         if (next === text) break;
         text = next;
     }

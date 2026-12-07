@@ -75,7 +75,7 @@ function reservedIpPolicy(value: unknown): ReservedIpPolicy {
 
     for (const entry of value) {
         if (!isReservedIpEntry(entry)) {
-            throw new TypeError(`UltraTon: Invalid permitReservedIps entry '${String(entry)}': expected an IP, CIDR or hostname.`);
+            throw new TypeError(`UltraTon: Invalid permitReservedIps entry '${printable(String(entry))}': expected an IP, CIDR or hostname.`);
         }
     }
     const policy = Object.freeze([...value] as string[]);
@@ -92,7 +92,7 @@ function assertPlainHeaders(headers: unknown): void {
     if (isPlainObject(headers)) return;
     const ctor: unknown = (Object.getPrototypeOf(headers) as { constructor?: unknown } | null)?.constructor;
     const name = typeof ctor === 'function' && ctor.name ? ctor.name : 'non-plain';
-    throw new TypeError(`UltraTon: Expected 'headers' to be a plain object, received a ${name} instance; pass a plain object, e.g. Object.fromEntries(headers).`);
+    throw new TypeError(`UltraTon: Expected 'headers' to be a plain object, received a ${printable(name)} instance; pass a plain object, e.g. Object.fromEntries(headers).`);
 }
 
 /**
@@ -106,20 +106,58 @@ function sanitizeHeaders(rawHeaders: Record<string, unknown>): Record<string, st
 
     for (const key in rawHeaders) {
         if (!Object.prototype.hasOwnProperty.call(rawHeaders, key)) continue;
-
-        const lowerKey = key.toLowerCase();
-        if (PROTOTYPE_KEYS.has(lowerKey)) continue;
-
-        assertHeaderName(key, lowerKey);
-        const clean = sanitizeHeaderValue(key, rawHeaders[key]);
-        if (clean === undefined) continue;
-        sanitized[lowerKey] = clean;
+        putHeader(sanitized, key, rawHeaders[key]);
     }
 
     return sanitized;
 }
 
+/**
+ * Checks one header and puts it under its lowercase name; a prototype key, and a value of a type that is dropped, add
+ * nothing. The name is checked as written, before lowercasing: KELVIN SIGN (U+212A) lowercases to 'k'.
+ * @throws {TypeError} As assertHeaderName and sanitizeHeaderValue; for `host`, which the URL sets on both engines (on
+ *   HTTP/1 it would reach another virtual host of an allowed address); and for a name set twice in different cases.
+ */
+function putHeader(sanitized: Record<string, string | string[]>, key: string, value: unknown): void {
+    assertHeaderName(key);
+    const lowerKey = key.toLowerCase();
+    if (PROTOTYPE_KEYS.has(lowerKey)) return;
+    const clean = sanitizeHeaderValue(key, value);
+    if (clean === undefined) return;
+    if (lowerKey === 'host') throw new TypeError(HOST_HEADER);
+    // Own keys only: a name polluted onto Object.prototype must not read as one this loop put.
+    if (Object.hasOwn(sanitized, lowerKey)) throw headerTwice(lowerKey);
+    sanitized[lowerKey] = clean;
+}
+
+// Engine-neutral, and still names HTTP/2 as the message did when only that engine refused it.
+const HOST_HEADER = "UltraTon: The 'host' header cannot be set on HTTP/2 requests or on HTTP/1.1 requests; it is derived from the URL.";
+
+const headerTwice = (lowerKey: string): TypeError =>
+    new TypeError(`UltraTon: Header '${printable(lowerKey)}' is set more than once, in different cases; header names are case-insensitive.`);
+
 const CRLF = /[\r\n\0]/;
+
+/** What a header value may not contain: anything but tab, visible ASCII and 0x80-0xFF (Node's HTTP/1 rule). */
+const INVALID_VALUE = /[^\t\x20-\x7E\x80-\xFF]/;
+
+/** A token (RFC 9110 5.6.2), any case: what a header name and a subprotocol name must be. */
+const TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
+/** Control characters (C0, DEL, C1) and the two Unicode line separators: what could forge a line in a log. */
+const UNPRINTABLE = /[\u0000-\u001F\u007F-\u009F\u2028\u2029]/g;
+
+/**
+ * Caller input as an error message may quote it: each control character, DEL, C1 character and U+2028/U+2029 as
+ * `\xNN` or `\uNNNN`, so that a message written to a log stays one line and cannot forge another. Anything else is
+ * left as it is, so a message for ordinary input reads as it always did.
+ */
+export function printable(text: string): string {
+    return text.replace(UNPRINTABLE, char => {
+        const code = char.charCodeAt(0);
+        return code > 0xff ? `\\u${code.toString(16).toUpperCase()}` : `\\x${code.toString(16).toUpperCase().padStart(2, '0')}`;
+    });
+}
 
 // Prototype pollution prevention, on the lowercased key that is assigned: '__PROTO__' would otherwise become
 // sanitized['__proto__'] and set the prototype of the headers object.
@@ -129,23 +167,26 @@ const isScalarHeader = (value: unknown): boolean => (typeof value === 'number' &
 /** A number or a boolean as the string it is sent as; anything else as it is. */
 const headerText = (value: unknown): unknown => isScalarHeader(value) ? String(value) : value;
 
-/** @throws {TypeError} For a name with CR, LF or NUL, and for an HTTP/2 pseudo-header (:authority, :path, ...): those belong to the client. */
-function assertHeaderName(key: string, lowerKey: string): void {
-    if (CRLF.test(lowerKey)) {
-        throw new TypeError(`UltraTon: Header key '${key}' contains invalid CRLF characters.`);
+/**
+ * @throws {TypeError} For a name with CR, LF or NUL, for an HTTP/2 pseudo-header (:authority, :path, ...): those belong
+ *   to the client, and for any other name that is not a token as written (a space, a colon, a non-ASCII character).
+ */
+function assertHeaderName(key: string): void {
+    if (TOKEN.test(key)) return;
+    if (CRLF.test(key)) {
+        throw new TypeError(`UltraTon: Header key '${printable(key)}' contains invalid CRLF characters.`);
     }
-    if (lowerKey.startsWith(':')) {
-        throw new TypeError(`UltraTon: Header key '${key}' is an HTTP/2 pseudo-header and cannot be set.`);
+    if (key.startsWith(':')) {
+        throw new TypeError(`UltraTon: Header key '${printable(key)}' is an HTTP/2 pseudo-header and cannot be set.`);
     }
+    throw new TypeError(`UltraTon: Header key '${printable(key)}' is not a valid header name: a name is letters, digits and !#$%&'*+-.^_\`|~ only.`);
 }
 
 /** A header value as a string or a list of strings; `undefined` for any other type, which is dropped. */
 function sanitizeHeaderValue(key: string, value: unknown): string | string[] | undefined {
     const text = headerText(value);
     if (typeof text === 'string') {
-        if (CRLF.test(text)) {
-            throw new TypeError(`UltraTon: Header value for '${key}' contains invalid CRLF characters.`);
-        }
+        assertHeaderText(text, 'Header value', key);
         return text;
     }
     if (Array.isArray(text)) return sanitizeHeaderList(key, text);
@@ -158,12 +199,25 @@ function sanitizeHeaderList(key: string, items: unknown[]): string[] {
     for (const raw of items) {
         const item = headerText(raw);
         if (typeof item !== 'string') continue;
-        if (CRLF.test(item)) {
-            throw new TypeError(`UltraTon: Header array value for '${key}' contains invalid CRLF characters.`);
-        }
+        assertHeaderText(item, 'Header array value', key);
         sanitized.push(item);
     }
     return sanitized;
+}
+
+/**
+ * Node's HTTP/1 rule for a value, on both engines: HTTP/2 writes a value as latin1, keeping only the low byte of each
+ * UTF-16 unit, so U+560D U+560A would go out as CR LF.
+ * @throws {TypeError} For CR, LF or NUL (the message they always had), and for any other unit outside tab, visible
+ *   ASCII and 0x80-0xFF.
+ */
+function assertHeaderText(text: string, label: string, key: string): void {
+    if (!INVALID_VALUE.test(text)) return;
+    if (CRLF.test(text)) {
+        throw new TypeError(`UltraTon: ${label} for '${printable(key)}' contains invalid CRLF characters.`);
+    }
+    const unit = (INVALID_VALUE.exec(text) as RegExpExecArray)[0].charCodeAt(0).toString(16).toUpperCase().padStart(4, '0');
+    throw new TypeError(`UltraTon: ${label} for '${printable(key)}' contains an invalid character (U+${unit}): a value is tab, visible ASCII and U+0080-U+00FF only.`);
 }
 
 /** A client's `headers` function, as given: what it returns is only trusted once evaluateHeaders has checked it. */
@@ -262,7 +316,7 @@ function assertKnownOptions(options: object): void {
     for (const key of Object.keys(options)) {
         if (ACCEPTED_KEYS.has(key)) continue;
         const hint = OPTION_HINTS.get(key) ?? ` Valid options: ${REQUEST_OPTION_KEYS.join(', ')}.`;
-        throw new TypeError(`UltraTon: Unknown option '${key}'.${hint}`);
+        throw new TypeError(`UltraTon: Unknown option '${printable(key)}'.${hint}`);
     }
 }
 
@@ -353,7 +407,7 @@ const isMethod = (value: unknown): value is string => typeof value === 'string' 
 export function methodOption(value: unknown, name = 'method'): string {
     if (value === 'CONNECT') throw new TypeError("UltraTon: CONNECT is not supported: it opens a tunnel, not a request. Tunnels go through the 'proxy' option.");
     if (!isMethod(value)) {
-        const received = typeof value === 'string' ? `'${value}'` : describeValue(value);
+        const received = typeof value === 'string' ? `'${printable(value)}'` : describeValue(value);
         throw new TypeError(`UltraTon: Expected '${name}' to be an HTTP method in uppercase (GET, PROPFIND, PURGE, ...), received ${received}.`);
     }
     return value;
@@ -463,7 +517,8 @@ function resolveJson(options: InternalRequestOptions, json: unknown): ResolvedBo
     try {
         serialized = JSON.stringify(json);
     } catch (err: unknown) {
-        throw new TypeError(`UltraTon: 'json' could not be serialized: ${err instanceof Error ? err.message : 'unknown error'}.`, { cause: err });
+        // The message may quote the caller's own text: a toJSON's error, a property name of a circular structure.
+        throw new TypeError(`UltraTon: 'json' could not be serialized: ${err instanceof Error ? printable(err.message) : 'unknown error'}.`, { cause: err });
     }
     if (serialized === undefined) {
         throw new TypeError("UltraTon: 'json' could not be serialized: functions and symbols have no JSON representation.");
@@ -545,8 +600,6 @@ function withEventStreamHeaders(headers: Record<string, unknown> | undefined): R
 
 /** The request options that apply to a WebSocket upgrade; the rest of REQUEST_OPTION_KEYS is refused by websocket(). */
 const WEBSOCKET_REQUEST_KEYS = new Set(['headers', 'query', 'timeoutMs', 'socketTimeoutMs', 'signal', 'permitReservedIps', 'auth']);
-/** A token (RFC 9110 5.6.2), any case: what a subprotocol name must be. */
-const TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 
 /**
  * Takes the WebSocket's own options (`protocols`, `maxMessageSize`, `pingIntervalMs`) out of the options of
@@ -581,7 +634,7 @@ function assertWebSocketRequestOptions(rest: Record<string, unknown>): void {
     for (const key of Object.keys(rest)) {
         if (!refusedByWebSocket(key, rest[key])) continue;
         discardBody(rest.body);
-        throw new TypeError(`UltraTon: websocket() does not take '${key}': it sends one upgrade request, follows no redirect and has no body. It takes ${[...WEBSOCKET_REQUEST_KEYS, 'protocols', 'maxMessageSize', 'pingIntervalMs'].join(', ')}.`);
+        throw new TypeError(`UltraTon: websocket() does not take '${printable(key)}': it sends one upgrade request, follows no redirect and has no body. It takes ${[...WEBSOCKET_REQUEST_KEYS, 'protocols', 'maxMessageSize', 'pingIntervalMs'].join(', ')}.`);
     }
 }
 
@@ -638,7 +691,7 @@ function listOption<T>(name: string, value: unknown, valid: (entry: unknown) => 
     if (!Array.isArray(value)) throw new TypeError(`UltraTon: Expected '${name}' to be ${expected}, received ${describeValue(value)}.`);
     for (const entry of value) {
         if (!valid(entry)) {
-            const received = typeof entry === 'string' ? `'${entry}'` : describeValue(entry);
+            const received = typeof entry === 'string' ? `'${printable(entry)}'` : describeValue(entry);
             throw new TypeError(`UltraTon: Expected '${name}' to be ${expected}, received ${received}.`);
         }
     }
@@ -664,7 +717,7 @@ export function retryOption(value: unknown): RetryInput | undefined {
 function assertRetryKeys(raw: Record<string, unknown>): void {
     for (const key of Object.keys(raw)) {
         if (!RETRY_OPTION_KEYS.includes(key)) {
-            throw new TypeError(`UltraTon: Unknown retry option '${key}'. Valid retry options: ${RETRY_OPTION_KEYS.join(', ')}.`);
+            throw new TypeError(`UltraTon: Unknown retry option '${printable(key)}'. Valid retry options: ${RETRY_OPTION_KEYS.join(', ')}.`);
         }
     }
 }
@@ -726,13 +779,13 @@ const describeValue = (value: unknown): string => {
 /** `a Map`, `an Object`; `a null-prototype object` when the prototype has no constructor name. */
 function describeObject(value: object): string {
     const name = (Object.getPrototypeOf(value) as { constructor?: { name?: string } } | null)?.constructor?.name || 'null-prototype object';
-    return `${/^[aeiou]/i.test(name) ? 'an' : 'a'} ${name}`;
+    return `${/^[aeiou]/i.test(name) ? 'an' : 'a'} ${printable(name)}`;
 }
 
 function pairValue(label: string, key: string, value: unknown): string {
     if (typeof value === 'string') return value;
     if (typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))) return String(value);
-    throw new TypeError(`UltraTon: Expected ${label} '${key}' to be a string, a finite number or a boolean, received ${describeValue(value)}.`);
+    throw new TypeError(`UltraTon: Expected ${label} '${printable(key)}' to be a string, a finite number or a boolean, received ${describeValue(value)}.`);
 }
 
 /**
@@ -852,7 +905,7 @@ function redirectHeadersOption(value: unknown): RedirectHeaders {
     throw new TypeError(`UltraTon: Expected 'redirectHeaders' to be 'all' or 'safe', received ${describeRedirectHeaders(value)}.`);
 }
 
-const describeRedirectHeaders = (value: unknown): string => value === null ? 'null' : typeof value === 'string' ? `'${value}'` : typeof value;
+const describeRedirectHeaders = (value: unknown): string => value === null ? 'null' : typeof value === 'string' ? `'${printable(value)}'` : typeof value;
 
 /** The `timings` option of a request or a client: `undefined` when unset. @throws {TypeError} If it is not a boolean. */
 export function timingsOption(value: unknown): boolean | undefined {
@@ -925,7 +978,7 @@ function assertTlsKeys(raw: Record<string, unknown>): void {
     for (const key of Object.keys(raw)) {
         if ((TLS_OPTION_KEYS as readonly string[]).includes(key)) continue;
         const hint = key === 'rejectUnauthorized' ? `${NO_VERIFY_OFF} tls: { ca }.` : ` Valid tls options: ${TLS_OPTION_KEYS.join(', ')}.`;
-        throw new TypeError(`UltraTon: Unknown tls option '${key}'.${hint}`);
+        throw new TypeError(`UltraTon: Unknown tls option '${printable(key)}'.${hint}`);
     }
 }
 
@@ -947,14 +1000,15 @@ function proxyOption(value: unknown): ProxyConfig | undefined {
     assertProxyAuthAndCa(socks, raw);
     const ca = tlsMaterial('proxy.ca', raw.ca);
     assertProxyNegotiate(socks, raw);
-    return Object.freeze({
+    // No prototype: an absent `auth` or `negotiate` must not be read from a polluted Object.prototype.
+    return Object.freeze(Object.assign(Object.create(null) as object, {
         ...present('negotiate', raw.negotiate as UltraTonProxyNegotiate | undefined),
         url,
         kind: socks ? 'socks5' : 'connect',
         resolve: proxyResolve(url, raw.resolve),
         ...present('auth', raw.auth as string | undefined),
         ...present('ca', ca),
-    }) as ProxyConfig;
+    })) as ProxyConfig;
 }
 
 /** `{ [key]: value }`, or nothing when the value is `undefined`: for an optional field of an object that is frozen. */
@@ -969,7 +1023,7 @@ function proxyFields(value: unknown): Record<string, unknown> {
     const raw = ownOptions(value);
     for (const key of Object.keys(raw)) {
         if (!PROXY_OPTION_KEYS.includes(key)) {
-            throw new TypeError(`UltraTon: Unknown proxy option '${key}'. Valid proxy options: ${PROXY_OPTION_KEYS.join(', ')}.`);
+            throw new TypeError(`UltraTon: Unknown proxy option '${printable(key)}'. Valid proxy options: ${PROXY_OPTION_KEYS.join(', ')}.`);
         }
     }
     validateType('proxy.url', raw.url ?? null, 'string');
@@ -1013,7 +1067,7 @@ function assertProxyResolve(url: URL, resolve: unknown): void {
     }
 }
 
-const describeResolve = (resolve: unknown): string => typeof resolve === 'string' ? `'${resolve}'` : describeValue(resolve);
+const describeResolve = (resolve: unknown): string => typeof resolve === 'string' ? `'${printable(resolve)}'` : describeValue(resolve);
 
 const proxyResolve = (url: URL, resolve: unknown): ProxyConfig['resolve'] =>
     (url.protocol === 'socks5h:' ? 'proxy' : resolve ?? 'local') as ProxyConfig['resolve'];
@@ -1072,7 +1126,7 @@ function assertSecureAgentKeys(raw: Record<string, unknown>): void {
     for (const key of Object.keys(raw)) {
         if (SECURE_AGENT_OPTION_KEYS.includes(key)) continue;
         const hint = SECURE_AGENT_HINTS.get(key) ?? ` Valid options: ${SECURE_AGENT_OPTION_KEYS.join(', ')}.`;
-        throw new TypeError(`UltraTon: Unknown option '${key}'.${hint}`);
+        throw new TypeError(`UltraTon: Unknown option '${printable(key)}'.${hint}`);
     }
 }
 
@@ -1140,7 +1194,7 @@ function assertClientKeys(raw: Record<string, unknown>): void {
     for (const key of Object.keys(raw)) {
         if (CLIENT_KEYS.has(key)) continue;
         const hint = CLIENT_OPTION_HINTS.get(key) ?? ` Valid options: ${CLIENT_OPTION_KEYS.join(', ')}.`;
-        throw new TypeError(`UltraTon: Unknown option '${key}'.${hint}`);
+        throw new TypeError(`UltraTon: Unknown option '${printable(key)}'.${hint}`);
     }
 }
 
@@ -1256,11 +1310,23 @@ export function mergeClientDefaults(options: ResolvedRequestOptions, defaults: C
     };
 }
 
-/** A copy of `headers` with lowercase keys and no prototype, so that an own '__proto__' key stays a plain key. */
+/**
+ * A copy of `headers` with lowercase keys and no prototype, so that an own '__proto__' key stays a plain key. A name
+ * that is not a token is kept as written, for sanitizeHeaders to refuse (lowercased, 'Coo' + U+212A KELVIN SIGN + 'ie' would be 'cookie').
+ * @throws {TypeError} For a name set twice in different cases, as sanitizeHeaders would.
+ */
 function lowercaseKeys(headers: Record<string, unknown>): ClientDefaults['headers'] {
     const lower: Record<string, unknown> = Object.create(null);
-    for (const name of Object.keys(headers)) lower[name.toLowerCase()] = headers[name];
+    for (const name of Object.keys(headers)) foldHeader(lower, name, headers[name]);
     return lower as ClientDefaults['headers'];
+}
+
+/** One header of lowercaseKeys. `undefined` and `null` never replace a value, as sanitizeHeaders drops both. */
+function foldHeader(lower: Record<string, unknown>, name: string, value: unknown): void {
+    const key = TOKEN.test(name) ? name.toLowerCase() : name;
+    if (value == null && Object.hasOwn(lower, key)) return;
+    if (value != null && lower[key] != null) throw headerTwice(key);
+    lower[key] = value;
 }
 
 /**
@@ -1395,12 +1461,19 @@ function mergeHeaders(defaults: ClientDefaults['headers'], own: unknown, acceptE
 const wantsEncoding = (defaults: ClientDefaults['headers'], acceptEncoding: string | undefined): boolean =>
     acceptEncoding !== undefined && defaults['accept-encoding'] === undefined;
 
+const setsOwn = (headers: Record<string, unknown>, name: string): boolean => Object.hasOwn(headers, name) && headers[name] !== undefined;
+
 /** Puts the request's headers over the merged ones; a header set to `undefined` keeps the default. */
 function overlayHeaders(merged: Record<string, unknown>, own: Record<string, unknown>): void {
-    for (const key of Object.keys(own)) {
-        if (own[key] === undefined) continue;
-        // Default keys are lowercase; the request's own key keeps its case so error messages name it as written.
-        delete merged[key.toLowerCase()];
-        merged[key] = own[key];
-    }
+    for (const key of Object.keys(own)) overlayHeader(merged, own, key);
+}
+
+function overlayHeader(merged: Record<string, unknown>, own: Record<string, unknown>, key: string): void {
+    if (own[key] === undefined) return;
+    // Default keys are lowercase; the request's own key keeps its case so error messages name it as written. A
+    // lowercase key the request sets itself stays: 'Accept' next to 'accept' is the request's own conflict, which
+    // sanitizeHeaders refuses whichever comes first.
+    const lower = key.toLowerCase();
+    if (!setsOwn(own, lower)) delete merged[lower];
+    merged[key] = own[key];
 }

@@ -152,6 +152,23 @@ for (const http2 of [false, true]) {
             assert.deepEqual(trusted.targets, ['/v1/items']);
         });
 
+        it('never yields a page a redirect served from another origin, the first one or a later one', async (t) => {
+            const other = await pagedServer(t, http2, () => ({ body: 'from elsewhere' }));
+            const trusted = await pagedServer(t, http2, target =>
+                target === '/first' ? { status: 302, location: `${other.base}/x` }
+                    : target === '/items' ? { link: '</items?page=2>; rel="next"' }
+                        : { status: 302, location: `${other.base}/y` });
+            const client = clientOf(t, http2, { maxRedirects: 5 });
+            const firstSeen: string[] = [];
+            await assert.rejects(async () => { for await (const page of client.paginate(`${trusted.base}/first`)) firstSeen.push(page.text()); },
+                { code: 'ERR_ULTRATON_PAGE_OUT_OF_SCOPE' });
+            assert.deepEqual(firstSeen, []);
+            const laterSeen: string[] = [];
+            await assert.rejects(async () => { for await (const page of client.paginate(`${trusted.base}/items`)) laterSeen.push(pathOf(page)); },
+                { code: 'ERR_ULTRATON_PAGE_OUT_OF_SCOPE' });
+            assert.deepEqual(laterSeen, ['/items']);
+        });
+
         it('resolves a relative link against the URL a same-origin redirect landed on', async (t) => {
             const { base, targets } = await pagedServer(t, http2, target =>
                 target === '/old/items' ? { status: 301, location: '/new/items' }

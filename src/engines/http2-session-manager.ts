@@ -15,6 +15,7 @@ import {
 import { isIP } from "node:net";
 import {
   assertAllowedIp,
+  assertProxyResolvedName,
   pinnedLookup,
   policyKey,
   type ReservedIpPolicy,
@@ -22,11 +23,11 @@ import {
 } from "../security/dns-pinner.ts";
 import { SecureHttpError, clientClosed, toNetworkError } from "../errors.ts";
 import { incompleteResponse } from "../helpers/response.ts";
-import { tunnelTo, type ProxyConfig } from "../proxy/tunnel.ts";
+import { assertTunnelable, tunnelTo, type ProxyConfig } from "../proxy/tunnel.ts";
 import tls from "node:tls";
 import type { Duplex } from "node:stream";
 import { performance } from "node:perf_hooks";
-import { TLS_MIN_VERSION } from "../constants.ts";
+import { OWN_CONNECT_KEYS, VERIFY_TLS } from "../constants.ts";
 import type { HopTimings } from "../helpers/diagnostics.ts";
 
 interface SessionEntry {
@@ -114,6 +115,23 @@ const bareHostOf = (hostname: string): string => {
   // URL.hostname keeps the brackets of an IPv6 literal ("[::1]"); DNS and SNI need the bare address.
   return bareHost.replace(/^\[|\]$/g, "");
 };
+
+/**
+ * Whether the target's addresses are looked up here: always, unless the proxy resolves names and `bareHost` is one (an
+ * IP literal is judged as itself). A name the proxy resolves is still refused when it is a loopback one the policy
+ * does not allow (see assertProxyResolvedName).
+ */
+function resolvesHere(proxy: ProxyConfig | undefined, bareHost: string, policy: ReservedIpPolicy): boolean {
+  if (proxy?.resolve !== "proxy" || isIP(bareHost) !== 0) return true;
+  // The SOCKS5 length cap first, as the HTTP/1 engine does: a name no proxy can carry is refused before any other check.
+  assertTunnelable(proxy, bareHost);
+  assertProxyResolvedName(bareHost, policy);
+  return false;
+}
+
+/** The `settings` an options object holds as its own: one read through the prototype could be a polluted one. */
+const ownSettings = (options: SecureClientSessionOptions | undefined): SecureClientSessionOptions["settings"] =>
+  options && Object.hasOwn(options, "settings") ? options.settings : undefined;
 
 /** Streams in flight per session, for `holdSession`. */
 const activeStreams = new WeakMap<ClientHttp2Session, number>();
@@ -430,7 +448,10 @@ export class Http2SessionManager {
     return entry;
   }
 
-  /** The addresses of the target, looked up and validated here unless the proxy resolves the name (an IP literal is still judged as itself). */
+  /**
+   * The addresses of the target, looked up and validated here unless the proxy resolves the name (an IP literal is still
+   * judged as itself). A name the proxy resolves is still refused when it is a loopback one the policy does not allow.
+   */
   async #resolveFor(
     target: URL,
     bareHost: string,
@@ -439,7 +460,7 @@ export class Http2SessionManager {
     times: AttemptTimes | undefined,
   ): Promise<{ resolveHere: boolean; addresses: Awaited<ReturnType<typeof resolveAndPinAll>> }> {
     const literal = isIP(bareHost) !== 0;
-    const resolveHere = proxy?.resolve !== "proxy" || literal;
+    const resolveHere = resolvesHere(proxy, bareHost, permitReservedIps);
     // Parsed, not compared as text: a scheme in any case ("HTTP://") is still plain http.
     const addresses = resolveHere
       ? await resolveAndPinAll(bareHost, permitReservedIps, this.#plainLoopbackOnly(target))
@@ -469,15 +490,19 @@ export class Http2SessionManager {
       Number(target.port) || 443,
       signal,
     );
-    const { ca, cert, key } = this.#tlsConfig ?? {};
+    // Own keys only: the config is an ordinary object, which would hand over a key polluted on Object.prototype.
+    const { ca, cert, key } = { ...OWN_CONNECT_KEYS, ...this.#tlsConfig };
     return tls.connect({
+      // Every key Node reads is the object's own: none comes from Object.prototype.
+      ...OWN_CONNECT_KEYS,
       socket: raw,
       ca, cert, key,
       // The certificate is checked against `host` when there is no SNI (an IP literal): without it Node would fall
       // back to the name of the socket it wraps, the proxy's, and accept the proxy's own certificate.
       host: bareHost,
       ...(isIP(bareHost) === 0 ? { servername: bareHost } : {}),
-      minVersion: TLS_MIN_VERSION,
+      // Explicit, not tls.connect's default, which follows NODE_TLS_REJECT_UNAUTHORIZED at runtime.
+      ...VERIFY_TLS,
       ALPNProtocols: ["h2"],
     });
   }
@@ -502,20 +527,25 @@ export class Http2SessionManager {
       ...overrideOptions,
     } as SecureClientSessionOptions & Record<string, unknown>;
     return {
+      // Every trust and destination key Node reads is the object's own (undefined where unused), so none comes from
+      // Object.prototype: a polluted `path` would connect to a local pipe, a polluted `ca` would be trusted.
+      ...OWN_CONNECT_KEYS,
       maxHeaderListPairs: MAX_HEADER_LIST_PAIRS,
       maxSessionMemory: MAX_SESSION_MEMORY_MB,
       ...baseOptions,
       settings: {
         maxHeaderListSize: MAX_HEADER_LIST_SIZE,
         initialWindowSize: H2_STREAM_WINDOW,
-        ...this.#tlsConfig?.settings,
-        ...overrideOptions?.settings,
+        ...ownSettings(this.#tlsConfig),
+        ...ownSettings(overrideOptions),
         // Nothing in UltraTon reads a pushed stream, so a server could park up to maxReservedRemoteStreams (200) of
         // them, each holding a window of data, outside maxSessionMemory and the idle timer. Refused: a PUSH_PROMISE
         // is then a protocol error that fails the request. Last, so that no override turns it back on.
         enablePush: false,
       },
-      minVersion: TLS_MIN_VERSION,
+      // Explicit, not tls.connect's default, which follows NODE_TLS_REJECT_UNAUTHORIZED at runtime. Last, so that no
+      // override turns verification off.
+      ...VERIFY_TLS,
       // The connect URL keeps the name; this is the only way it becomes addresses (see pinnedLookup). Node never
       // calls it for an IP literal, which connects to the literal resolveAndPinAll just judged.
       lookup: pinnedLookup(addresses),

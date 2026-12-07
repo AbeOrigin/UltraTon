@@ -1,8 +1,8 @@
 /**
  * `maxConcurrency`: at most N calls in flight per origin, the rest waiting in order. The wait counts against
  * `timeoutMs`, an abort or `close()` takes a call out of the queue, and every call gives its slot back exactly once
- * (for `stream()`, when its body ends, fails or is cancelled). Unit tests of OriginLimiter first, then the client
- * against loopback servers on both engines.
+ * (for `stream()`, when its body has arrived whole, read or not, fails or is cancelled). Unit tests of OriginLimiter
+ * first, then the client against loopback servers on both engines.
  */
 import { describe, it, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
@@ -288,13 +288,22 @@ for (const engine of ENGINES) {
         });
 
         it('stream() holds its slot until the body is cancelled', async (t) => {
-            const { url } = await server(t, engine, 0);
+            // A body still arriving holds its connection; one that arrived whole frees it, read or not (see below).
+            const { url } = await server(t, engine, 0, (path, reply) => reply(200, 'ok', path !== '/open'));
             const client = clientOf(t, engine, { maxConcurrency: 1 });
-            const res = await client.stream(url);
+            const res = await client.stream(`${url}/open`);
             const next = client.get(url);
             assert.equal(await settledWithin(next, 150), 'pending');
             await res.body.cancel();
             assert.equal((await next).statusCode, 200);
+        });
+
+        it('stream() gives its slot back once the whole body has arrived, unread', async (t) => {
+            const { url } = await server(t, engine, 0);
+            const client = clientOf(t, engine, { maxConcurrency: 1 });
+            const res = await client.stream(url);
+            assert.equal((await client.get(url, { timeoutMs: 2000 })).statusCode, 200);
+            assert.equal(await new Response(res.body).text(), 'ok', 'the body is still there to read');
         });
 
         it('stream() gives its slot back when the body is read to the end, or when assertOk() refuses it', async (t) => {

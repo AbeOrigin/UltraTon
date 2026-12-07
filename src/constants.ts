@@ -1,3 +1,5 @@
+import tls from 'node:tls';
+
 export const HTTP_CODES_REDIRECTS: ReadonlySet<number> = new Set([301, 302, 303, 307, 308]);
 export const MAX_REDIRECTS_CEILING = 20;
 /** `timeoutMs` when neither the request nor the client sets it. */
@@ -27,6 +29,32 @@ export const H2_CONNECTION_WINDOW = 16 * 1024 * 1024;
  * which `--tls-min-v1.0` (also through NODE_OPTIONS) or any module in the process can lower.
  */
 export const TLS_MIN_VERSION = 'TLSv1.2';
+
+/**
+ * Certificate verification on every TLS connection UltraTon opens, set explicitly: tls.connect's own default follows
+ * NODE_TLS_REJECT_UNAUTHORIZED, which any module can set to '0' at runtime. The identity check is the one Node had at
+ * import, before anything could replace it.
+ */
+export const VERIFY_TLS = Object.freeze({ rejectUnauthorized: true, checkServerIdentity: tls.checkServerIdentity, minVersion: TLS_MIN_VERSION });
+
+/**
+ * The trust keys Node reads from TLS options, as own `undefined`: spread first into an option object, they keep a key
+ * polluted on Object.prototype (a CA, a secureContext) from being read where the object holds none of its own.
+ * Safe in an agent's own options too, which Node merges over every request's.
+ */
+export const OWN_TLS_KEYS = Object.freeze({
+    ca: undefined, cert: undefined, key: undefined, pfx: undefined, passphrase: undefined, secureContext: undefined,
+    secureProtocol: undefined, crl: undefined, pskCallback: undefined, path: undefined, socketPath: undefined,
+});
+
+/**
+ * The keys that pick where a socket goes, as own `undefined`, on top of OWN_TLS_KEYS: for the final object handed to
+ * tls.connect, net.connect or http2.connect only (spread first, so the real values win). Never in an agent's options,
+ * where `lookup` or `servername` would replace the request's pinned lookup and SNI.
+ */
+export const OWN_CONNECT_KEYS = Object.freeze({
+    ...OWN_TLS_KEYS, servername: undefined, socket: undefined, createConnection: undefined, lookup: undefined,
+});
 
 export const IDLE_TIMEOUT = 10000;
 /** Idle pooled HTTP/1.1 sockets are reaped after this, as with Node's global agent, in the client's agents and the secure ones. */
