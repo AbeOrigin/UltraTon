@@ -9,6 +9,25 @@ const MESSAGE = { request: { method: 'GET', origin: 'https://api.example.com', p
 
 const events = (count) => 'id: 1\nevent: tick\ndata: {"n":1,"ok":true}\n\n'.repeat(count) + ': comment\n\n';
 
+// A loopback server for the engine cases, started by the first call (run() is synchronous) and unref'd so it never keeps the run alive.
+function localEngine(m, path, extra = {}) {
+  let ready;
+  const start = async () => {
+    const { default: http } = await import('node:http');
+    const { resolveClientOptions } = await import(new URL('../../src/helpers/request-options.ts', import.meta.url).href);
+    const server = http.createServer((req, res) => {
+      if (req.url === '/go') { res.writeHead(302, { location: '/x' }); return res.end(); }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{"a":1}');
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    server.unref();
+    const { headersFn, ...defaults } = resolveClientOptions({ permitReservedIps: true, allowPlainHttp: true }, 'perf').defaults;
+    return { url: `http://127.0.0.1:${server.address().port}${path}`, options: { ...defaults, ...extra }, engine: new m.Http1Engine({}, undefined, undefined, true) };
+  };
+  return async () => { const { engine, url, options } = await (ready ??= start()); return engine.request(url, options); };
+}
+
 export const CASES = [
   { name: 'nextLink, two links', file: 'src/helpers/link-header.ts', run: (m) => () => m.nextLink(LINK) },
   { name: 'parseSafeUrl', file: 'src/helpers/url-parser.ts', run: (m) => () => m.parseSafeUrl('https://api.example.com/v1/items?x=1') },
@@ -18,6 +37,8 @@ export const CASES = [
     run: (m) => { const policy = Object.freeze(['10.0.0.0/8', 'fc00::/7', 'internal.corp']); return () => m.assertAllowedIp('10.1.2.3', policy, 'internal.corp'); } },
   { name: 'assertAllowedIp, reserved IPv6 on a frozen allowlist', file: 'src/security/dns-pinner.ts',
     run: (m) => { const policy = Object.freeze(['10.0.0.0/8', 'fc00::/7']); return () => m.assertAllowedIp('fd12:3456::1', policy); } },
+  { name: 'Http1Engine.request, local GET', file: 'src/engines/http1.ts', run: (m) => localEngine(m, '/x') },
+  { name: 'Http1Engine.request, one redirect', file: 'src/engines/http1.ts', run: (m) => localEngine(m, '/go', { maxRedirects: 5 }) },
   { name: 'authSchemes, three challenges', file: 'src/proxy/tunnel.ts',
     run: (m) => { const headers = ['Proxy-Authenticate: NTLM', 'Proxy-Authenticate: Negotiate', 'Proxy-Authenticate: Basic realm="corp, intranet", Digest nonce="abc"', 'Content-Length: 0'].join('\r\n'); return () => m.authSchemes(headers); } },
   { name: 'ipv6Bytes, compressed', file: 'src/proxy/tunnel.ts', run: (m) => () => m.ipv6Bytes('2001:db8::8a2e:370:7334') },
