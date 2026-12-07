@@ -12,6 +12,11 @@ interface OriginState {
     readonly queue: Waiter[];
 }
 
+/** Fails every call still waiting in `state`, oldest first (each takes itself out of the queue, so it is read from a copy). */
+function failWaiting(state: OriginState, error: Error): void {
+    for (const waiter of [...state.queue]) waiter.fail(error);
+}
+
 /**
  * At most `limit` calls in flight per origin; the rest wait in order. Not public: the client's `maxConcurrency`. An
  * origin with nothing in flight and nobody waiting is forgotten, so the map only holds the origins in use.
@@ -71,9 +76,7 @@ export class OriginLimiter {
     /** Rejects everyone still waiting with `error`, and every later call; what is in flight keeps its slot. */
     close(error: Error): void {
         this.#closed = error;
-        for (const state of [...this.#origins.values()]) {
-            for (const waiter of [...state.queue]) waiter.fail(error);
-        }
+        for (const state of [...this.#origins.values()]) failWaiting(state, error);
     }
 
     /** The slot `state` just granted: given back once, to the oldest waiter if there is one. */
