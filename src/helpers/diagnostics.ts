@@ -96,23 +96,34 @@ export class TimingsCollector {
     snapshot(): UltraTonTimings {
         const totalMs = performance.now() - this.#startedAt;
         const { marks, isReused } = this.#last;
-        const connected = marks.secure ?? marks.connect;
-        // Nothing goes out before the connection is up: an HTTP/2 stream opened on a connecting session waits for it.
-        const ready = marks.sent ?? connected ?? marks.start;
-        const sent = ready === undefined || connected === undefined ? ready : Math.max(ready, connected);
         const phases = {
             queuedMs: this.#queuedMs === undefined ? undefined : tenth(this.#queuedMs),
             dnsMs: between(marks.start, marks.lookup),
             connectMs: between(marks.lookup ?? marks.start, marks.connect),
             tlsMs: between(marks.connect, marks.secure),
-            firstByteMs: between(sent, marks.response),
+            firstByteMs: between(requestSent(marks), marks.response),
         };
         const timings: Record<string, number | boolean> = {};
-        for (const [name, value] of Object.entries(phases)) if (value !== undefined) timings[name] = value;
+        for (const [name, value] of Object.entries(phases)) {
+            if (value === undefined) continue;
+            timings[name] = value;
+        }
         timings.totalMs = tenth(totalMs);
         timings.reusedConnection = isReused;
         return timings as unknown as UltraTonTimings;
     }
+}
+
+type Marks = HopTimings['marks'];
+
+/**
+ * When the request went out: its own mark, else the connection's (nothing goes out before it is up: an HTTP/2 stream
+ * opened on a connecting session waits for it), else the start.
+ */
+function requestSent(marks: Marks): number | undefined {
+    const connected = marks.secure ?? marks.connect;
+    const ready = marks.sent ?? connected ?? marks.start;
+    return ready === undefined || connected === undefined ? ready : Math.max(ready, connected);
 }
 
 const start = diagnosticsChannel.channel('ultraton:request:start');
@@ -195,7 +206,7 @@ export interface RequestObserver {
  * The timings are numbers and one boolean; nothing creates or measures them when this returns `undefined`.
  */
 export function observeRequest(method: string, url: string, own?: TimingsCollector): RequestObserver | undefined {
-    if (!(start.hasSubscribers || response.hasSubscribers || failure.hasSubscribers || retry.hasSubscribers)) return undefined;
+    if (!hasSubscribers()) return undefined;
     if (!URL.canParse(url)) return undefined;
     const parsed = new URL(url);
     // ;params dropped per segment (/a;jsessionid=x/b is /a/b): servers often carry session ids in them.
@@ -206,30 +217,47 @@ export function observeRequest(method: string, url: string, own?: TimingsCollect
     return {
         timings: collector,
         retry(info) {
-            if (!retry.hasSubscribers) return;
-            retry.publish({
-                request,
-                attempt: info.attempt,
-                delayMs: info.delayMs,
-                statusCode: info.statusCode,
-                error: info.error === undefined ? undefined : describeError(info.error),
-            });
+            publishRetry(request, info);
         },
         track(result) {
-            return result.then(res => {
-                if (response.hasSubscribers) {
-                    // The ones the response carries, when the call asked for them: one measurement, never two that differ.
-                    const timings = res.timings ?? collector.snapshot();
-                    response.publish({ request, statusCode: res.statusCode, durationMs: timings.totalMs, timings });
-                }
-                return res;
-            }, (err: unknown) => {
-                if (failure.hasSubscribers) {
-                    const timings = collector.snapshot();
-                    failure.publish({ request, error: describeError(err), durationMs: timings.totalMs, timings });
-                }
-                throw err;
-            });
+            return trackResult(result, request, collector);
         },
     };
+}
+
+const hasSubscribers = (): boolean => start.hasSubscribers || response.hasSubscribers || failure.hasSubscribers || retry.hasSubscribers;
+
+function publishRetry(request: UltraTonDiagnosticsRequest, info: UltraTonRetryInfo): void {
+    if (!retry.hasSubscribers) return;
+    retry.publish({
+        request,
+        attempt: info.attempt,
+        delayMs: info.delayMs,
+        statusCode: info.statusCode,
+        error: info.error === undefined ? undefined : describeError(info.error),
+    });
+}
+
+/** Publishes `ultraton:request:response` or `ultraton:request:error` when `result` settles, and passes it on. */
+function trackResult<R extends { readonly statusCode: number; readonly timings?: UltraTonTimings }>(result: Promise<R>, request: UltraTonDiagnosticsRequest, collector: TimingsCollector): Promise<R> {
+    return result.then(res => {
+        publishResponse(res, request, collector);
+        return res;
+    }, (err: unknown) => {
+        publishFailure(err, request, collector);
+        throw err;
+    });
+}
+
+function publishResponse(res: { readonly statusCode: number; readonly timings?: UltraTonTimings }, request: UltraTonDiagnosticsRequest, collector: TimingsCollector): void {
+    if (!response.hasSubscribers) return;
+    // The ones the response carries, when the call asked for them: one measurement, never two that differ.
+    const timings = res.timings ?? collector.snapshot();
+    response.publish({ request, statusCode: res.statusCode, durationMs: timings.totalMs, timings });
+}
+
+function publishFailure(err: unknown, request: UltraTonDiagnosticsRequest, collector: TimingsCollector): void {
+    if (!failure.hasSubscribers) return;
+    const timings = collector.snapshot();
+    failure.publish({ request, error: describeError(err), durationMs: timings.totalMs, timings });
 }
