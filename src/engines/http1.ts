@@ -17,7 +17,7 @@ import { BodyReader, createBodyStream } from '../helpers/body-reader.ts';
 import { KEEP_ALIVE } from '../helpers/keep-alive.ts';
 import { frameBody, isSinkClosed, limitRequestBody, StreamedBody } from '../helpers/request-body.ts';
 import { assertTunnelable, kTunnelSignal, tunnelTo, type ProxyConfig } from '../proxy/tunnel.ts';
-import { isIP } from 'node:net';
+import { isIP, type Socket } from 'node:net';
 import tls from 'node:tls';
 import { finished, type Duplex } from 'node:stream';
 import type { HopTimings, TimingsCollector } from '../helpers/diagnostics.ts';
@@ -71,6 +71,103 @@ class TunnelAgent extends https.Agent {
             }, (err: Error) => callback(err));
         return undefined;
     }
+}
+
+/** What one hop of the exchange came to. */
+type HopOutcome = { statusCode: number, headers: http.IncomingHttpHeaders, data: Buffer, bodySize?: number, isRedirect: boolean, body?: ReadableStream<Uint8Array>, socket?: Duplex, head?: Buffer };
+
+/** One hop in progress: what its handlers share. `timer` is the absolute timeout, `bodyError` the streamed body's own failure. */
+interface HopState {
+    readonly reqOpts: SecureUltraTonRequestOptions;
+    readonly body: Buffer | StreamedBody | undefined;
+    readonly followRedirects: boolean;
+    readonly stream: { maxBodySize: number } | undefined;
+    readonly phases: HopTimings | undefined;
+    readonly upgrade: boolean | undefined;
+    readonly hop: AbortController | undefined;
+    readonly resolve: (outcome: HopOutcome) => void;
+    readonly reject: (err: unknown) => void;
+    onSocketTimeout: () => void;
+    timer: NodeJS.Timeout | undefined;
+    bodyError: unknown;
+}
+
+/** The hostname of a URL without the brackets of an IPv6 literal, so that it parses as an IP. Names pass through. */
+const bareHostname = (urlObj: URL): string => urlObj.hostname.replace(/^\[|\]$/g, '');
+
+/** A streamed body cannot be sent again: a 307/308 is returned to the caller instead of being followed. */
+const canFollow = (state: HopState, status: number): boolean =>
+    state.followRedirects && !(state.body instanceof StreamedBody && (status === 307 || status === 308));
+
+/** A redirect that will be followed: its body is skipped (never buffered, so never held to maxBodySize); one that will not be is an ordinary response, as on HTTP/2. */
+function isFollowed(state: HopState, res: IncomingMessage): boolean {
+    const status = res.statusCode;
+    const isRedirect = status !== undefined && HTTP_CODES_REDIRECTS.has(status);
+    return isRedirect && Boolean(res.headers.location) && canFollow(state, status as number);
+}
+
+/**
+ * The response is complete while the upload is still open (the server answered early): the socket cannot be reused, and
+ * a stalled or endless source must not hold it, so the request is ended here.
+ */
+const stopUpload = (req: ClientRequest, body: Buffer | StreamedBody | undefined): void => {
+    if (body instanceof StreamedBody && !req.writableFinished) req.destroy();
+};
+
+const tunnelSignalOf = (hop: AbortController | undefined, signal: AbortSignal | undefined): AbortSignal | undefined =>
+    hop && signal ? AbortSignal.any([hop.signal, signal]) : hop?.signal;
+
+/** What the diagnostics events need of the socket of a hop: when it connected, was secured, and the request sent. */
+function watchPhases(req: ClientRequest, phases: HopTimings): void {
+    req.once('socket', socket => phaseSocket(req, phases, socket));
+    // The request and its body were flushed to the socket, which is up by then.
+    req.once('finish', () => phases.mark('sent'));
+}
+
+function phaseSocket(req: ClientRequest, phases: HopTimings, socket: Socket): void {
+    // A pooled socket had no lookup nor connect of its own.
+    if (req.reusedSocket) return phases.reused();
+    // The lookup is marked by `lookup`: it can answer before this event.
+    if (socket.connecting) {
+        socket.once('connect', () => phases.mark('connect'));
+    } else {
+        // A tunnel through the proxy, handed over once up: its lookup ran inside TunnelAgent.
+        phases.mark('connect');
+    }
+    if (socket instanceof tls.TLSSocket) socket.once('secureConnect', () => phases.mark('secure'));
+}
+
+/**
+ * Events, not `for await`: the async iterator costs a promise and a microtask turn per chunk. finished() rejects as the
+ * iterator did: a socket error, or a close before 'end' (ERR_STREAM_PREMATURE_CLOSE). A write that throws (maxBodySize,
+ * a decoding error) destroys `res` with it, as leaving the loop did.
+ */
+function readInto(res: IncomingMessage, reader: BodyReader): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+        res.on('data', (chunk: Buffer) => {
+            try {
+                reader.write(chunk);
+            } catch (err: unknown) {
+                res.destroy(err as Error);
+            }
+        });
+        finished(res, err => (err ? reject(err) : resolve()));
+    });
+}
+
+/** A hop that is a redirect to follow. */
+const isFollowedRedirect = (hop: HopOutcome, reqOpts: SecureUltraTonRequestOptions): boolean =>
+    hop.isRedirect && Boolean(hop.headers.location) && reqOpts.maxRedirects > 0;
+
+/** The hop as the response reports it among its redirects. */
+const redirectRecord = (urlObj: URL, hop: HopOutcome, reqOpts: SecureUltraTonRequestOptions) => Object.freeze(reqOpts.redirectHopHeaders
+    ? { url: urlObj.href, statusCode: hop.statusCode, headers: responseHeaders(hop.headers) }
+    : { url: urlObj.href, statusCode: hop.statusCode });
+
+function finalResponse<T>(hop: HopOutcome, url: string, redirects: UltraTonRedirect[]): UltraTonResponse<T> | UltraTonStreamResponse {
+    const followed = redirects.length > 0 ? Object.freeze(redirects) : NO_REDIRECTS;
+    if (hop.body) return createStreamResponse(hop.statusCode, hop.headers, hop.body, url, followed);
+    return createResponse<T>(hop.statusCode, hop.headers, hop.data, url, followed, hop.bodySize);
 }
 
 /** The HTTP/1.1 engine behind `UltraTonClient`. Not public: the client validates and merges the options it receives. */
@@ -143,35 +240,10 @@ export class Http1Engine {
         });
 
         try {
-            // Events, not `for await`: the async iterator costs a promise and a microtask turn per chunk. finished()
-            // rejects as the iterator did: a socket error, or a close before 'end' (ERR_STREAM_PREMATURE_CLOSE).
-            // A write that throws (maxBodySize, a decoding error) destroys `res` with it, as leaving the loop did.
-            await new Promise<void>((resolve, reject) => {
-                res.on('data', (chunk: Buffer) => {
-                    try {
-                        reader.write(chunk);
-                    } catch (err: unknown) {
-                        res.destroy(err as Error);
-                    }
-                });
-                finished(res, err => (err ? reject(err) : resolve()));
-            });
+            // A decoding failure or a decoded overflow surfaces asynchronously: destroying the request ends the loop below.
+            await readInto(res, reader);
         } catch (err: unknown) {
-            clearTimeout(executionTimer);
-            if (reader.error) {
-                req.destroy();
-                throw reader.error;
-            }
-            reader.destroy();
-            // A caller abort is not a network fault: it surfaces as the signal's own reason, like before the body started.
-            if (reqOpts.signal?.aborted) throw reqOpts.signal.reason;
-            // close() destroyed the socket mid-body: say so instead of reporting a reset connection.
-            if (this.#closed) throw clientClosed();
-            const code = (err as NodeJS.ErrnoException | undefined)?.code;
-            // A socket error with a code (ECONNRESET, ERR_STREAM_PREMATURE_CLOSE, ...) maps like any other network error;
-            // a stream that just ends early has none, which is a reset connection as far as the caller is concerned.
-            if (typeof code === 'string') throw toNetworkError(err);
-            throw incompleteResponse(err);
+            throw this.#failedBody(err, reader, req, reqOpts, executionTimer);
         }
 
         // The absolute timeout still runs while the queued compressed bytes finish decoding.
@@ -186,6 +258,24 @@ export class Http1Engine {
         }
     }
 
+    /** What a body that failed to arrive is reported as. */
+    #failedBody(err: unknown, reader: BodyReader, req: ClientRequest, reqOpts: SecureUltraTonRequestOptions, executionTimer: NodeJS.Timeout | undefined): unknown {
+        clearTimeout(executionTimer);
+        if (reader.error) {
+            req.destroy();
+            return reader.error;
+        }
+        reader.destroy();
+        // A caller abort is not a network fault: it surfaces as the signal's own reason, like before the body started.
+        if (reqOpts.signal?.aborted) return reqOpts.signal.reason;
+        // close() destroyed the socket mid-body: say so instead of reporting a reset connection.
+        if (this.#closed) return clientClosed();
+        const code = (err as NodeJS.ErrnoException | undefined)?.code;
+        // A socket error with a code (ECONNRESET, ERR_STREAM_PREMATURE_CLOSE, ...) maps like any other network error;
+        // a stream that just ends early has none, which is a reset connection as far as the caller is concerned.
+        return typeof code === 'string' ? toNetworkError(err) : incompleteResponse(err);
+    }
+
     private _executeSingleNetworkHop(
         urlObj: URL,
         reqOpts: SecureUltraTonRequestOptions,
@@ -195,212 +285,219 @@ export class Http1Engine {
         stream?: { maxBodySize: number },
         phases?: HopTimings,
         upgrade?: boolean
-    ): Promise<{ statusCode: number, headers: import('node:http').IncomingHttpHeaders, data: Buffer, bodySize?: number, isRedirect: boolean, body?: ReadableStream<Uint8Array>, socket?: Duplex, head?: Buffer }> {
+    ): Promise<HopOutcome> {
         return new Promise((resolve, reject) => {
-            let executionTimer: NodeJS.Timeout | undefined;
-
-            const transport = this.#transport || (urlObj.protocol === 'http:' ? http.request : https.request);
-            
             // The body dictates the framing (see frameBody); chunked is set here so Node frames it that way for every method.
             const headers = { ...reqOpts.headers };
             frameBody(headers, body, true);
-            // A streamed body cannot be sent again: a 307/308 is returned to the caller instead of being followed.
-            const canFollow = (status: number) => followRedirects && !(body instanceof StreamedBody && (status === 307 || status === 308));
-            // The streamed body's own failure (its stream, a limit, the length): what the request reports, mid-response too.
-            let bodyError: unknown;
-            // The response is complete while the upload is still open (the server answered early): the socket cannot be
-            // reused, and a stalled or endless source must not hold it, so the request is ended here.
-            const stopUpload = () => {
-                if (body instanceof StreamedBody && !req.writableFinished) req.destroy();
+            const state: HopState = {
+                reqOpts, body, followRedirects, stream, phases, upgrade,
+                // Ends a proxy tunnel still being set up for this hop when the hop gives up: abort, timeout (see TunnelAgent).
+                // Only a proxy tunnel uses it: without a proxy no controller is made per hop.
+                hop: this.#proxy ? new AbortController() : undefined,
+                resolve, reject,
+                onSocketTimeout: () => undefined,
+                timer: undefined,
+                bodyError: undefined,
             };
 
-            // Ends a proxy tunnel still being set up for this hop when the hop gives up: abort, timeout (see TunnelAgent).
-            // Only a proxy tunnel uses it: without a proxy no controller is made per hop.
-            const hop = this.#proxy ? new AbortController() : undefined;
-            const tunnelSignal = hop && reqOpts.signal ? AbortSignal.any([hop.signal, reqOpts.signal]) : hop?.signal;
-
-            // The TLS name comes from the URL, which WHATWG canonicalized, never from a caller's Host header: Node's agent
-            // would otherwise take it from there, and a non-canonical IP (`127.1`) checked as a DNS name is the confusion
-            // behind CVE-2026-106069/-106072. An IP literal gets '': no SNI, and the certificate is checked against the IP.
-            const bareHostname = urlObj.hostname.replace(/^\[|\]$/g, '');
             // Before the request: creating it is what opens a new socket and starts its lookup.
             phases?.mark('start');
-            // Only what Node reads: the rest of reqOpts (limits, policy, redirects) is UltraTon's, and Node copies every
-            // key of this object into the request's options.
-            const req = transport(urlObj, {
-                method: reqOpts.method,
-                auth: reqOpts.auth,
-                signal: reqOpts.signal,
-                ...(hop ? { [kTunnelSignal]: tunnelSignal } : {}),
-                servername: isIP(bareHostname) === 0 ? bareHostname : '',
-                headers,
-                timeout: reqOpts.socketTimeoutMs,
-                agent: this.#agentFor(reqOpts.permitReservedIps, urlObj.protocol),
-                lookup: (lookupHostname: string, lookupOptions: LookupOptions, callback: (err: NodeJS.ErrnoException | null, address: string | LookupAddress[], family?: number) => void) => {
-                    // Over plain http every address must also be loopback: a `*.localhost` name can resolve anywhere.
-                    // `allowPlainHttp` lifts that rule; the policy still judges every address.
-                    resolveAndPinAll(lookupHostname, reqOpts.permitReservedIps, urlObj.protocol === 'http:' && !this.#allowPlainHttp)
-                        .then(addresses => {
-                            // Only a new socket (or a tunnel, see TunnelAgent) looks up, and never an IP literal.
-                            phases?.mark('lookup');
-                            // close() ran while DNS was pending: a socket opened now would outlive it, unpooled and unreachable.
-                            if (this.#closed) throw clientClosed();
-                            // With autoSelectFamily (Node's default) the socket asks for every address and races them
-                            // (Happy Eyeballs). Each one was validated, so whichever connects is allowed.
-                            if (lookupOptions.all) callback(null, addresses);
-                            else callback(null, addresses[0].address, addresses[0].family);
-                        })
-                        .catch(err => {
-                            // Passing the error back into the Node HTTP machinery so it emits an 'error' event on req
-                            callback(err as NodeJS.ErrnoException, '', 4);
-                        });
-                }
-            });
-
-            if (currentTimeoutMs > 0) {
-                executionTimer = setTimeout(() => {
-                    hop?.abort();
-                    req.destroy();
-                    reject(absoluteTimeout(reqOpts.timeoutMs));
-                }, currentTimeoutMs);
-            }
-
+            const req = this.#transportFor(urlObj)(urlObj, this.#nodeOptions(urlObj, state, headers));
+            this.#armTimer(req, state, currentTimeoutMs);
             // Only while someone listens to the diagnostics events (see observeRequest): otherwise no listener is added.
-            if (phases) {
-                req.once('socket', socket => {
-                    // A pooled socket had no lookup nor connect of its own.
-                    if (req.reusedSocket) return phases.reused();
-                    // The lookup is marked by `lookup` below: it can answer before this event.
-                    if (socket.connecting) {
-                        socket.once('connect', () => phases.mark('connect'));
-                    } else {
-                        // A tunnel through the proxy, handed over once up: its lookup ran inside TunnelAgent.
-                        phases.mark('connect');
-                    }
-                    if (socket instanceof tls.TLSSocket) socket.once('secureConnect', () => phases.mark('secure'));
-                });
-                // The request and its body were flushed to the socket, which is up by then.
-                req.once('finish', () => phases.mark('sent'));
-            }
-
-            if (upgrade) {
-                // Node hands the socket over and takes it out of the agent's pool: it never serves HTTP again. The
-                // request's timeout and the agent's idle timeout stay armed on it until the WebSocket disarms them.
-                req.on('upgrade', (res: IncomingMessage, socket: Duplex, head: Buffer) => {
-                    clearTimeout(executionTimer);
-                    req.off('timeout', onSocketTimeout);
-                    resolve({ statusCode: res.statusCode as number, headers: res.headers, data: Buffer.alloc(0), isRedirect: false, socket, head });
-                });
-            }
-
-            req.on('response', (res: IncomingMessage) => {
-                phases?.mark('response');
-                // An upgrade the server declined (any status, a 101 without the upgrade headers included): the
-                // status and headers only, the body unread, the socket destroyed rather than pooled.
-                if (upgrade) {
-                    clearTimeout(executionTimer);
-                    res.destroy();
-                    req.destroy();
-                    return resolve({ statusCode: res.statusCode as number, headers: res.headers, data: Buffer.alloc(0), isRedirect: false });
-                }
-                const isRedirect = res.statusCode !== undefined && HTTP_CODES_REDIRECTS.has(res.statusCode);
-                const location = res.headers.location;
-
-                // Only a redirect that will be followed skips its body (never buffered, so never held to maxBodySize);
-                // one that will not be followed is an ordinary response, body included, as on HTTP/2.
-                if (isRedirect && location && canFollow(res.statusCode as number)) {
-                    res.destroy(); // Dump incoming V8 buffers natively before recurse
-                    req.destroy(); // Kill socket cleanly
-                    clearTimeout(executionTimer);
-                    return resolve({
-                        statusCode: res.statusCode as number,
-                        headers: res.headers,
-                        data: Buffer.alloc(0),
-                        isRedirect: true
-                    });
-                }
-
-                // A stream hands the body over with the headers. timeoutMs covered the wait for them; from here the
-                // socket's own idle timer must stop (a paused socket is idle whenever the consumer is slow) and the
-                // body stream's timer, which only runs while the consumer waits for data, takes over.
-                if (stream) {
-                    clearTimeout(executionTimer);
-                    req.setTimeout(0);
-                    req.off('timeout', onSocketTimeout);
-                    return resolve({
-                        statusCode: res.statusCode as number,
-                        headers: res.headers,
-                        data: Buffer.alloc(0),
-                        isRedirect: false,
-                        body: createBodyStream({
-                            source: res,
-                            contentEncoding: res.headers['content-encoding'],
-                            decompress: reqOpts.decompress,
-                            maxBodySize: stream.maxBodySize,
-                            declaredLength: declaredBodyLength(reqOpts.method, res.statusCode as number, res.headers),
-                            socketTimeoutMs: reqOpts.socketTimeoutMs,
-                            signal: reqOpts.signal,
-                            tooLarge: () => bodyTooLarge(stream.maxBodySize),
-                            idle: () => idleTimeout(reqOpts.socketTimeoutMs),
-                            mapError: err => bodyError ?? (this.#closed ? clientClosed() : toNetworkError(err)),
-                            onSourceEnd: stopUpload,
-                        }),
-                    });
-                }
-
-                this._consumeResponseBuffer(res, req as ClientRequest, reqOpts, executionTimer)
-                    .then(({ data, wireBytes, size }) => {
-                        // llhttp already fails a body cut short of its content-length; checked here too so both
-                        // engines share one rule and a truncated body can never resolve as a success. The
-                        // content-length counts the bytes on the wire, before any content-encoding is undone.
-                        const declared = declaredBodyLength(reqOpts.method, res.statusCode as number, res.headers);
-                        if (declared !== undefined && wireBytes !== declared) return reject(incompleteResponse());
-                        resolve({
-                            statusCode: res.statusCode as number,
-                            headers: res.headers,
-                            data,
-                            bodySize: reqOpts.discardBody ? size : undefined,
-                            isRedirect: false
-                        });
-                        stopUpload();
-                    })
-                    .catch(reject);
-            });
-
-            const onSocketTimeout = () => {
-                hop?.abort();
-                req.destroy();
-                clearTimeout(executionTimer);
-                reject(idleTimeout(reqOpts.socketTimeoutMs));
-            };
-            req.on('timeout', onSocketTimeout);
-
-            req.on('error', (err: Error) => {
-                req.destroy();
-                clearTimeout(executionTimer);
-                // close() destroyed the socket: that is the reason, not the reset it causes.
-                // Node's socket/TLS messages embed the resolved IP and port: map them to a code-only error.
-                // A caller abort is reported as the signal's reason (Node's own AbortError only wraps it).
-                reject(bodyError ?? (reqOpts.signal?.aborted ? reqOpts.signal.reason : this.#closed ? clientClosed() : toNetworkError(err)));
-            });
-
-            if (!(body instanceof StreamedBody)) {
-                req.end(body);
-                return;
-            }
-            // Each chunk is read only once the previous one reached the socket. The request ending first (answered,
-            // aborted, timed out) reports its own outcome. The body's own failure ends the exchange with that error, even
-            // once the server started answering: the response cannot complete without the body. A response already read
-            // in full has resolved and keeps its result.
-            body.pump(req).then(() => req.end(), (err: unknown) => {
-                if (isSinkClosed(err)) return;
-                bodyError = err;
-                clearTimeout(executionTimer);
-                hop?.abort();
-                reject(err);
-                req.destroy();
-            });
+            if (phases) watchPhases(req, phases);
+            if (upgrade) req.on('upgrade', (res: IncomingMessage, socket: Duplex, head: Buffer) => this.#onUpgrade(req, state, res, socket, head));
+            req.on('response', (res: IncomingMessage) => this.#onResponse(req, state, res));
+            state.onSocketTimeout = () => this.#onSocketTimeout(req, state);
+            req.on('timeout', state.onSocketTimeout);
+            req.on('error', (err: Error) => this.#onError(req, state, err));
+            this.#sendBody(req, state);
         });
+    }
+
+    #transportFor(urlObj: URL): typeof https.request | typeof http.request {
+        return this.#transport || (urlObj.protocol === 'http:' ? http.request : https.request);
+    }
+
+    /** Only what Node reads: the rest of reqOpts (limits, policy, redirects) is UltraTon's, and Node copies every key of this object into the request's options. */
+    #nodeOptions(urlObj: URL, state: HopState, headers: SecureUltraTonRequestOptions['headers']) {
+        const { reqOpts, hop, phases } = state;
+        // The TLS name comes from the URL, which WHATWG canonicalized, never from a caller's Host header: Node's agent
+        // would otherwise take it from there, and a non-canonical IP (`127.1`) checked as a DNS name is the confusion
+        // behind CVE-2026-106069/-106072. An IP literal gets '': no SNI, and the certificate is checked against the IP.
+        const bare = bareHostname(urlObj);
+        return {
+            method: reqOpts.method,
+            auth: reqOpts.auth,
+            signal: reqOpts.signal,
+            ...(hop ? { [kTunnelSignal]: tunnelSignalOf(hop, reqOpts.signal) } : {}),
+            servername: isIP(bare) === 0 ? bare : '',
+            headers,
+            timeout: reqOpts.socketTimeoutMs,
+            agent: this.#agentFor(reqOpts.permitReservedIps, urlObj.protocol),
+            lookup: this.#pinnedLookup(urlObj, reqOpts, phases),
+        };
+    }
+
+    #pinnedLookup(urlObj: URL, reqOpts: SecureUltraTonRequestOptions, phases: HopTimings | undefined) {
+        return (lookupHostname: string, lookupOptions: LookupOptions, callback: (err: NodeJS.ErrnoException | null, address: string | LookupAddress[], family?: number) => void) => {
+            // Over plain http every address must also be loopback: a `*.localhost` name can resolve anywhere.
+            // `allowPlainHttp` lifts that rule; the policy still judges every address.
+            resolveAndPinAll(lookupHostname, reqOpts.permitReservedIps, urlObj.protocol === 'http:' && !this.#allowPlainHttp)
+                .then(addresses => {
+                    // Only a new socket (or a tunnel, see TunnelAgent) looks up, and never an IP literal.
+                    phases?.mark('lookup');
+                    // close() ran while DNS was pending: a socket opened now would outlive it, unpooled and unreachable.
+                    if (this.#closed) throw clientClosed();
+                    // With autoSelectFamily (Node's default) the socket asks for every address and races them
+                    // (Happy Eyeballs). Each one was validated, so whichever connects is allowed.
+                    if (lookupOptions.all) callback(null, addresses);
+                    else callback(null, addresses[0].address, addresses[0].family);
+                })
+                .catch(err => {
+                    // Passing the error back into the Node HTTP machinery so it emits an 'error' event on req
+                    callback(err as NodeJS.ErrnoException, '', 4);
+                });
+        };
+    }
+
+    #armTimer(req: ClientRequest, state: HopState, currentTimeoutMs: number): void {
+        if (currentTimeoutMs <= 0) return;
+        state.timer = setTimeout(() => {
+            state.hop?.abort();
+            req.destroy();
+            state.reject(absoluteTimeout(state.reqOpts.timeoutMs));
+        }, currentTimeoutMs);
+    }
+
+    /** Node hands the socket over and takes it out of the agent's pool: it never serves HTTP again. The request's timeout and the agent's idle timeout stay armed on it until the WebSocket disarms them. */
+    #onUpgrade(req: ClientRequest, state: HopState, res: IncomingMessage, socket: Duplex, head: Buffer): void {
+        clearTimeout(state.timer);
+        req.off('timeout', state.onSocketTimeout);
+        state.resolve({ statusCode: res.statusCode as number, headers: res.headers, data: Buffer.alloc(0), isRedirect: false, socket, head });
+    }
+
+    #onResponse(req: ClientRequest, state: HopState, res: IncomingMessage): void {
+        state.phases?.mark('response');
+        if (state.upgrade) return this.#declinedUpgrade(req, state, res);
+        if (isFollowed(state, res)) return this.#redirected(req, state, res);
+        if (state.stream) return this.#streamed(req, state, res, state.stream);
+        this.#buffered(req, state, res);
+    }
+
+    /** An upgrade the server declined (any status, a 101 without the upgrade headers included): the status and headers only, the body unread, the socket destroyed rather than pooled. */
+    #declinedUpgrade(req: ClientRequest, state: HopState, res: IncomingMessage): void {
+        clearTimeout(state.timer);
+        res.destroy();
+        req.destroy();
+        state.resolve({ statusCode: res.statusCode as number, headers: res.headers, data: Buffer.alloc(0), isRedirect: false });
+    }
+
+    #redirected(req: ClientRequest, state: HopState, res: IncomingMessage): void {
+        res.destroy(); // Dump incoming V8 buffers natively before recurse
+        req.destroy(); // Kill socket cleanly
+        clearTimeout(state.timer);
+        state.resolve({
+            statusCode: res.statusCode as number,
+            headers: res.headers,
+            data: Buffer.alloc(0),
+            isRedirect: true
+        });
+    }
+
+    /**
+     * A stream hands the body over with the headers. timeoutMs covered the wait for them; from here the socket's own idle
+     * timer must stop (a paused socket is idle whenever the consumer is slow) and the body stream's timer, which only
+     * runs while the consumer waits for data, takes over.
+     */
+    #streamed(req: ClientRequest, state: HopState, res: IncomingMessage, stream: { maxBodySize: number }): void {
+        const { reqOpts } = state;
+        clearTimeout(state.timer);
+        req.setTimeout(0);
+        req.off('timeout', state.onSocketTimeout);
+        state.resolve({
+            statusCode: res.statusCode as number,
+            headers: res.headers,
+            data: Buffer.alloc(0),
+            isRedirect: false,
+            body: createBodyStream({
+                source: res,
+                contentEncoding: res.headers['content-encoding'],
+                decompress: reqOpts.decompress,
+                maxBodySize: stream.maxBodySize,
+                declaredLength: declaredBodyLength(reqOpts.method, res.statusCode as number, res.headers),
+                socketTimeoutMs: reqOpts.socketTimeoutMs,
+                signal: reqOpts.signal,
+                tooLarge: () => bodyTooLarge(stream.maxBodySize),
+                idle: () => idleTimeout(reqOpts.socketTimeoutMs),
+                mapError: err => state.bodyError ?? (this.#closed ? clientClosed() : toNetworkError(err)),
+                onSourceEnd: () => stopUpload(req, state.body),
+            }),
+        });
+    }
+
+    #buffered(req: ClientRequest, state: HopState, res: IncomingMessage): void {
+        this._consumeResponseBuffer(res, req, state.reqOpts, state.timer)
+            .then(consumed => this.#bufferedDone(req, state, res, consumed))
+            .catch(state.reject);
+    }
+
+    #bufferedDone(req: ClientRequest, state: HopState, res: IncomingMessage, { data, wireBytes, size }: { data: Buffer, wireBytes: number, size: number }): void {
+        const { reqOpts } = state;
+        // llhttp already fails a body cut short of its content-length; checked here too so both
+        // engines share one rule and a truncated body can never resolve as a success. The
+        // content-length counts the bytes on the wire, before any content-encoding is undone.
+        const declared = declaredBodyLength(reqOpts.method, res.statusCode as number, res.headers);
+        if (declared !== undefined && wireBytes !== declared) return state.reject(incompleteResponse());
+        state.resolve({
+            statusCode: res.statusCode as number,
+            headers: res.headers,
+            data,
+            bodySize: reqOpts.discardBody ? size : undefined,
+            isRedirect: false
+        });
+        stopUpload(req, state.body);
+    }
+
+    #onSocketTimeout(req: ClientRequest, state: HopState): void {
+        state.hop?.abort();
+        req.destroy();
+        clearTimeout(state.timer);
+        state.reject(idleTimeout(state.reqOpts.socketTimeoutMs));
+    }
+
+    #onError(req: ClientRequest, state: HopState, err: Error): void {
+        req.destroy();
+        clearTimeout(state.timer);
+        const { signal } = state.reqOpts;
+        // close() destroyed the socket: that is the reason, not the reset it causes.
+        // Node's socket/TLS messages embed the resolved IP and port: map them to a code-only error.
+        // A caller abort is reported as the signal's reason (Node's own AbortError only wraps it).
+        state.reject(state.bodyError ?? (signal?.aborted ? signal.reason : this.#closed ? clientClosed() : toNetworkError(err)));
+    }
+
+    /**
+     * Each chunk is read only once the previous one reached the socket. The request ending first (answered, aborted, timed
+     * out) reports its own outcome. The body's own failure ends the exchange with that error, even once the server started
+     * answering: the response cannot complete without the body. A response already read in full has resolved and keeps its result.
+     */
+    #sendBody(req: ClientRequest, state: HopState): void {
+        const { body } = state;
+        if (!(body instanceof StreamedBody)) {
+            req.end(body);
+            return;
+        }
+        body.pump(req).then(() => req.end(), (err: unknown) => this.#bodyFailed(req, state, err));
+    }
+
+    #bodyFailed(req: ClientRequest, state: HopState, err: unknown): void {
+        if (isSinkClosed(err)) return;
+        state.bodyError = err;
+        clearTimeout(state.timer);
+        state.hop?.abort();
+        state.reject(err);
+        req.destroy();
     }
 
     /**
@@ -414,9 +511,9 @@ export class Http1Engine {
         const urlObj: URL = parseSafeUrl(url, undefined, this.#allowPlainHttp);
         // URL.hostname keeps the brackets on IPv6 literals; strip them so they parse as IPs. Hostnames pass through.
         // For a literal the "hostname" is the literal itself, which no hostname entry of an allowlist can match.
-        const bareHostname = urlObj.hostname.replace(/^\[|\]$/g, '');
-        assertAllowedIp(bareHostname, reqOpts.permitReservedIps, bareHostname);
-        if (this.#proxy && urlObj.protocol === 'https:') assertTunnelable(this.#proxy, bareHostname);
+        const bare = bareHostname(urlObj);
+        assertAllowedIp(bare, reqOpts.permitReservedIps, bare);
+        if (this.#proxy && urlObj.protocol === 'https:') assertTunnelable(this.#proxy, bare);
         return urlObj;
     }
 
@@ -458,20 +555,12 @@ export class Http1Engine {
             const hop = await this._executeSingleNetworkHop(urlObj, reqOpts, currentOptions.body, currentTimeoutMs, reqOpts.maxRedirects > 0,
                 stream && { maxBodySize: stream.maxBodySize ?? reqOpts.maxBodySize }, timings?.hop());
 
-            if (hop.isRedirect && hop.headers.location && reqOpts.maxRedirects > 0) {
-                const next = followRedirect(hop.statusCode, hop.headers.location, urlObj, currentOptions, reqOpts, redirects.length, this.#allowPlainHttp);
-                redirects.push(Object.freeze(reqOpts.redirectHopHeaders
-                    ? { url: urlObj.href, statusCode: hop.statusCode, headers: responseHeaders(hop.headers) }
-                    : { url: urlObj.href, statusCode: hop.statusCode }));
-                currentUrl = next.url;
-                currentOptions = next.options;
-                reqOpts = buildSafeRequestOptions(currentOptions);
-                continue;
-            }
-
-            const followed = redirects.length > 0 ? Object.freeze(redirects) : NO_REDIRECTS;
-            if (hop.body) return createStreamResponse(hop.statusCode, hop.headers, hop.body, currentUrl, followed);
-            return createResponse<T>(hop.statusCode, hop.headers, hop.data, currentUrl, followed, hop.bodySize);
+            if (!isFollowedRedirect(hop, reqOpts)) return finalResponse<T>(hop, currentUrl, redirects);
+            const next = followRedirect(hop.statusCode, hop.headers.location!, urlObj, currentOptions, reqOpts, redirects.length, this.#allowPlainHttp);
+            redirects.push(redirectRecord(urlObj, hop, reqOpts));
+            currentUrl = next.url;
+            currentOptions = next.options;
+            reqOpts = buildSafeRequestOptions(currentOptions);
         }
     }
 }

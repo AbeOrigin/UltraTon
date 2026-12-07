@@ -141,6 +141,44 @@ export function holdSession(session: ClientHttp2Session): () => void {
 /** How many requests currently hold `session` (see `holdSession`). */
 export const heldStreams = (session: ClientHttp2Session): number => activeStreams.get(session) ?? 0;
 
+/** The URL a session connects to: the pool key's origin as it is, or a bare name over https. */
+const originUrl = (hostname: string): string => hostname.includes("://") ? hostname : `https://${hostname}`;
+
+/** What a caller learns of the attempt it joined: when it started, looked up and connected (or will, once it does). */
+function markPhases(times: AttemptTimes | undefined, phases: HopTimings | undefined): void {
+  if (!phases || !times) return;
+  phases.mark("start", times.start);
+  if (times.lookup !== undefined) phases.mark("lookup", times.lookup);
+  if (times.connect !== undefined) phases.mark("connect", times.connect);
+  else times.connecting.push(phases);
+}
+
+/** The session is up: records when, and marks the callers that joined before it was. */
+function markConnected(times: AttemptTimes): void {
+  const at = performance.now();
+  times.connect = at;
+  for (const phases of times.connecting.splice(0)) phases.mark("connect", at);
+}
+
+/** An idle period of a held session ended without a frame: a PING unanswered since the last one kills it. `false` when it did. */
+function pingSession(session: ClientHttp2Session, ping: { unanswered: boolean }): boolean {
+  if (ping.unanswered) return destroyUnanswered(session);
+  ping.unanswered = true;
+  try {
+    session.ping((err) => {
+      if (!err || (err as NodeJS.ErrnoException).code === "ERR_HTTP2_PING_CANCEL") ping.unanswered = false;
+    });
+  } catch {
+    ping.unanswered = false;
+  }
+  return true;
+}
+
+const destroyUnanswered = (session: ClientHttp2Session): false => {
+  if (!session.destroyed) session.destroy(incompleteResponse());
+  return false;
+};
+
 export class Http2SessionManager {
   #sessions: Map<string, SessionEntry> = new Map();
   /** Sessions that got a GOAWAY: out of the pool, finishing their streams, still closed by closeAll(). Value: pool key. */
@@ -177,9 +215,8 @@ export class Http2SessionManager {
    */
   public closeSession(hostname: string): void {
     for (const [key, entry] of [...this.#sessions]) {
-      if (originOf(key) === hostname) {
-        this.#destroySession(key, entry.session);
-      }
+      if (originOf(key) !== hostname) continue;
+      this.#destroySession(key, entry.session);
     }
   }
 
@@ -246,78 +283,86 @@ export class Http2SessionManager {
     phases: HopTimings | undefined,
   ): Promise<SessionEntry> {
     const key = poolKey(hostname, permitReservedIps);
-    const entry = this.#sessions.get(key);
+    const reusable = this.#reusable(key, phases);
+    if (reusable) return reusable;
 
-    if (entry) {
-      const { session, createdAt } = entry;
-      const isExpired = Date.now() - createdAt > this.#maxLifespanMs;
-
-      if (!session.destroyed && !session.closed && !isExpired) {
-        phases?.reused();
-        return entry;
-      }
-
-      if (isExpired) {
-        // Graceful shutdown, like a GOAWAY: out of the pool at once (so concurrent callers arriving before the async
-        // 'close' event hit the #pendingConnections deduplication gate instead of spawning a duplicate connection),
-        // existing streams finish, and closeAll() still destroys it while they do.
-        this.#retireSession(key, session);
-      }
-    }
-
-    // If a connection attempt is already in progress for this policy, share it
-    let attempt = this.#pendingConnections.get(key);
-    const opened = attempt === undefined;
-    let forget = () => {};
-
-    if (attempt === undefined) {
-      const abandoned = new AbortController();
-      const times: AttemptTimes | undefined = phases && { start: performance.now(), connecting: [] };
-      const created: Attempt = {
-        waiters: 0,
-        abandoned,
-        times,
-        promise: this.#establishConnection(
-          key,
-          hostname,
-          overrideOptions,
-          permitReservedIps,
-          // Read after the DNS await, by which point this caller has registered as a waiter.
-          () => created.waiters > 0,
-          abandoned.signal,
-          times,
-        ),
-      };
-      attempt = created;
-      this.#pendingConnections.set(key, created);
-      // Only its own entry: a newer attempt may have taken the key since. Running on settle, however late,
-      // also gives the promise a rejection handler for when every caller has already gone away.
-      forget = () => {
-        if (this.#pendingConnections.get(key) === created) {
-          this.#pendingConnections.delete(key);
-        }
-      };
-      created.promise.then(forget, forget);
-    }
-
+    const { attempt, forget } = this.#attemptFor(key, hostname, overrideOptions, permitReservedIps, phases);
     attempt.waiters++;
     try {
       const established = await (signal
-        ? untilAborted(attempt.promise, signal, opened ? forget : undefined)
+        ? untilAborted(attempt.promise, signal, forget)
         : attempt.promise);
-      const { times } = attempt;
-      if (phases && times) {
-        phases.mark("start", times.start);
-        if (times.lookup !== undefined) phases.mark("lookup", times.lookup);
-        if (times.connect !== undefined) phases.mark("connect", times.connect);
-        else times.connecting.push(phases);
-      }
+      markPhases(attempt.times, phases);
       return established;
     } finally {
       attempt.waiters--;
       // After a settled attempt this changes nothing; before, it stops a tunnel nobody will use.
       if (attempt.waiters === 0) attempt.abandoned.abort();
     }
+  }
+
+  /** The pooled session of `key` when it can serve; one past its lifespan is retired on the way. */
+  #reusable(key: string, phases: HopTimings | undefined): SessionEntry | undefined {
+    const entry = this.#sessions.get(key);
+    if (!entry) return undefined;
+    const { session, createdAt } = entry;
+    const isExpired = Date.now() - createdAt > this.#maxLifespanMs;
+
+    if (!session.destroyed && !session.closed && !isExpired) {
+      phases?.reused();
+      return entry;
+    }
+
+    if (isExpired) {
+      // Graceful shutdown, like a GOAWAY: out of the pool at once (so concurrent callers arriving before the async
+      // 'close' event hit the #pendingConnections deduplication gate instead of spawning a duplicate connection),
+      // existing streams finish, and closeAll() still destroys it while they do.
+      this.#retireSession(key, session);
+    }
+    return undefined;
+  }
+
+  /**
+   * The connection attempt in progress for this policy and origin, shared; or a new one, with the `forget` that takes it
+   * out of the pending map (only the caller that opened it passes that to untilAborted).
+   */
+  #attemptFor(
+    key: string,
+    hostname: string,
+    overrideOptions: SecureClientSessionOptions | undefined,
+    permitReservedIps: ReservedIpPolicy,
+    phases: HopTimings | undefined,
+  ): { attempt: Attempt; forget: (() => void) | undefined } {
+    const joined = this.#pendingConnections.get(key);
+    if (joined !== undefined) return { attempt: joined, forget: undefined };
+
+    const abandoned = new AbortController();
+    const times: AttemptTimes | undefined = phases && { start: performance.now(), connecting: [] };
+    const created: Attempt = {
+      waiters: 0,
+      abandoned,
+      times,
+      promise: this.#establishConnection(
+        key,
+        hostname,
+        overrideOptions,
+        permitReservedIps,
+        // Read after the DNS await, by which point this caller has registered as a waiter.
+        () => created.waiters > 0,
+        abandoned.signal,
+        times,
+      ),
+    };
+    this.#pendingConnections.set(key, created);
+    // Only its own entry: a newer attempt may have taken the key since. Running on settle, however late,
+    // also gives the promise a rejection handler for when every caller has already gone away.
+    const forget = () => {
+      if (this.#pendingConnections.get(key) === created) {
+        this.#pendingConnections.delete(key);
+      }
+    };
+    created.promise.then(forget, forget);
+    return { attempt: created, forget };
   }
 
   async #establishConnection(
@@ -339,43 +384,109 @@ export class Http2SessionManager {
     // Every address is validated (an IP literal is judged as itself): one disallowed address rejects the lookup.
     // The origin's scheme is part of the pool key, so an h2c session only ever holds addresses checked as loopback
     // (unless the client set `allowPlainHttp`, which lifts that rule for every session of its pool).
-    const connectUrl = hostname.includes("://") ? hostname : `https://${hostname}`;
+    const connectUrl = originUrl(hostname);
     const target = new URL(connectUrl);
     // Plain http goes to loopback only (anywhere with `allowPlainHttp`, which a proxy excludes) and never through the
     // proxy. With resolve: 'proxy' the proxy resolves the name, so nothing is looked up here; an IP literal is still
     // judged as itself.
     const proxy = target.protocol === "https:" ? this.#proxy : undefined;
-    const resolveHere = proxy?.resolve !== "proxy" || isIP(bareHost) !== 0;
-    // Parsed, not compared as text: a scheme in any case ("HTTP://") is still plain http.
-    const addresses = resolveHere
-      ? await resolveAndPinAll(bareHost, permitReservedIps, target.protocol === "http:" && !this.allowPlainHttp)
-      : [];
-    // An IP literal is judged, not looked up: it has no lookup time.
-    if (times && resolveHere && isIP(bareHost) === 0) times.lookup = performance.now();
+    const { resolveHere, addresses } = await this.#resolveFor(target, bareHost, proxy, permitReservedIps, times);
 
     // Through the proxy: a CONNECT tunnel to the validated addresses in order (or the name), then TLS to the target
     // over it, with ALPN h2 and the certificate checked against the name, as on a direct connection.
-    let tunnelled: Duplex | undefined;
-    if (proxy) {
-      const raw = await tunnelTo(
-        proxy,
-        resolveHere ? addresses.map(({ address }) => address) : [bareHost],
-        Number(target.port) || 443,
-        AbortSignal.any([closing, abandoned]),
+    const tunnelled = proxy
+      ? await this.#tunnelThrough(proxy, target, bareHost, resolveHere ? addresses : undefined, AbortSignal.any([closing, abandoned]))
+      : undefined;
+
+    const connectionOptions = this.#sessionOptions(overrideOptions, addresses, bareHost);
+
+    // Every caller timed out while the lookup hung: do not open a connection nobody will use.
+    if (!wanted()) {
+      tunnelled?.destroy();
+      throw new SecureHttpError(
+        "UltraTon: Connection attempt was abandoned before it connected.",
       );
-      const { ca, cert, key } = this.#tlsConfig ?? {};
-      tunnelled = tls.connect({
-        socket: raw,
-        ca, cert, key,
-        // The certificate is checked against `host` when there is no SNI (an IP literal): without it Node would fall
-        // back to the name of the socket it wraps, the proxy's, and accept the proxy's own certificate.
-        host: bareHost,
-        ...(isIP(bareHost) === 0 ? { servername: bareHost } : {}),
-        minVersion: TLS_MIN_VERSION,
-        ALPNProtocols: ["h2"],
-      });
     }
 
+    // The caller that opened an attempt can give up and leave the pending map while a joiner keeps waiting, so a newer
+    // attempt may have pooled a session for this key during our lookup. Setting ours would orphan that one from the
+    // pool and closeAll(): use it. Nothing may be awaited between this check and the `set` below.
+    const pooled = this.#livePooled(key);
+    if (pooled) {
+      tunnelled?.destroy();
+      return pooled;
+    }
+
+    const newSession = this.#connect(connectUrl, tunnelled, connectionOptions);
+    this.#watchSession(key, newSession, times);
+
+    const entry: SessionEntry = {
+      session: newSession,
+      createdAt: Date.now(),
+      ips: addresses.map(({ address }) => address),
+    };
+    this.#sessions.set(key, entry);
+
+    return entry;
+  }
+
+  /** The addresses of the target, looked up and validated here unless the proxy resolves the name (an IP literal is still judged as itself). */
+  async #resolveFor(
+    target: URL,
+    bareHost: string,
+    proxy: ProxyConfig | undefined,
+    permitReservedIps: ReservedIpPolicy,
+    times: AttemptTimes | undefined,
+  ): Promise<{ resolveHere: boolean; addresses: Awaited<ReturnType<typeof resolveAndPinAll>> }> {
+    const literal = isIP(bareHost) !== 0;
+    const resolveHere = proxy?.resolve !== "proxy" || literal;
+    // Parsed, not compared as text: a scheme in any case ("HTTP://") is still plain http.
+    const addresses = resolveHere
+      ? await resolveAndPinAll(bareHost, permitReservedIps, this.#plainLoopbackOnly(target))
+      : [];
+    // An IP literal is judged, not looked up: it has no lookup time.
+    const looked = resolveHere && !literal;
+    if (times && looked) times.lookup = performance.now();
+    return { resolveHere, addresses };
+  }
+
+  /** Plain http reaches loopback only, unless the client allows it anywhere. */
+  #plainLoopbackOnly(target: URL): boolean {
+    return target.protocol === "http:" && !this.allowPlainHttp;
+  }
+
+  /** TLS to the target over a CONNECT tunnel through `proxy` (to `addresses`, or to the name when there are none to give). */
+  async #tunnelThrough(
+    proxy: ProxyConfig,
+    target: URL,
+    bareHost: string,
+    addresses: Awaited<ReturnType<typeof resolveAndPinAll>> | undefined,
+    signal: AbortSignal,
+  ): Promise<Duplex> {
+    const raw = await tunnelTo(
+      proxy,
+      addresses ? addresses.map(({ address }) => address) : [bareHost],
+      Number(target.port) || 443,
+      signal,
+    );
+    const { ca, cert, key } = this.#tlsConfig ?? {};
+    return tls.connect({
+      socket: raw,
+      ca, cert, key,
+      // The certificate is checked against `host` when there is no SNI (an IP literal): without it Node would fall
+      // back to the name of the socket it wraps, the proxy's, and accept the proxy's own certificate.
+      host: bareHost,
+      ...(isIP(bareHost) === 0 ? { servername: bareHost } : {}),
+      minVersion: TLS_MIN_VERSION,
+      ALPNProtocols: ["h2"],
+    });
+  }
+
+  #sessionOptions(
+    overrideOptions: SecureClientSessionOptions | undefined,
+    addresses: Awaited<ReturnType<typeof resolveAndPinAll>>,
+    bareHost: string,
+  ): SecureClientSessionOptions & { maxHeaderListPairs?: number } {
     const {
       // Each of these would let the socket go somewhere other than the validated addresses.
       host: _host,
@@ -390,9 +501,7 @@ export class Http2SessionManager {
       ...this.#tlsConfig,
       ...overrideOptions,
     } as SecureClientSessionOptions & Record<string, unknown>;
-    const connectionOptions: SecureClientSessionOptions & {
-      maxHeaderListPairs?: number;
-    } = {
+    return {
       maxHeaderListPairs: MAX_HEADER_LIST_PAIRS,
       maxSessionMemory: MAX_SESSION_MEMORY_MB,
       ...baseOptions,
@@ -413,35 +522,23 @@ export class Http2SessionManager {
       // SNI and the certificate check use the name. An IP literal is never sent as SNI (RFC 6066; Node's DEP0123).
       ...(isIP(bareHost) === 0 ? { servername: bareHost } : {}),
     };
+  }
 
-    // Every caller timed out while the lookup hung: do not open a connection nobody will use.
-    if (!wanted()) {
-      tunnelled?.destroy();
-      throw new SecureHttpError(
-        "UltraTon: Connection attempt was abandoned before it connected.",
-      );
-    }
-
-    // The caller that opened an attempt can give up and leave the pending map while a joiner keeps waiting, so a newer
-    // attempt may have pooled a session for this key during our lookup. Setting ours would orphan that one from the
-    // pool and closeAll(): use it. Nothing may be awaited between this check and the `set` below.
+  /** The session pooled under `key` while it is usable and within its lifespan. */
+  #livePooled(key: string): SessionEntry | undefined {
     const pooled = this.#sessions.get(key);
-    if (
-      pooled &&
-      !pooled.session.closed &&
-      !pooled.session.destroyed &&
-      Date.now() - pooled.createdAt <= this.#maxLifespanMs
-    ) {
-      tunnelled?.destroy();
-      return pooled;
-    }
+    if (!pooled || pooled.session.closed || pooled.session.destroyed) return undefined;
+    return Date.now() - pooled.createdAt <= this.#maxLifespanMs ? pooled : undefined;
+  }
 
-    // The origin itself (scheme, name, port): http2.connect hands the name, the options and so `lookup` to
-    // net.connect (h2c) or tls.connect, where autoSelectFamily (on by default) races the validated addresses.
-
-    let newSession: ClientHttp2Session;
+  /** The origin itself (scheme, name, port): http2.connect hands the name, the options and so `lookup` to net.connect (h2c) or tls.connect, where autoSelectFamily (on by default) races the validated addresses. */
+  #connect(
+    connectUrl: string,
+    tunnelled: Duplex | undefined,
+    connectionOptions: SecureClientSessionOptions,
+  ): ClientHttp2Session {
     try {
-      newSession = this.#connectFn(
+      return this.#connectFn(
         connectUrl,
         tunnelled ? { ...connectionOptions, createConnection: () => tunnelled } : connectionOptions,
       );
@@ -449,7 +546,10 @@ export class Http2SessionManager {
       tunnelled?.destroy();
       throw toNetworkError(err);
     }
+  }
 
+  /** What keeps the pool right about a session for as long as it lives: its errors, connect, idle timeout, GOAWAY, close. */
+  #watchSession(key: string, newSession: ClientHttp2Session, times: AttemptTimes | undefined): void {
     // Attach 'error' FIRST — before setTimeout or any other logic — to eliminate
     // the synchronous gap between session creation and error handler registration.
     newSession.on("error", () => this.#destroySession(key, newSession));
@@ -457,11 +557,7 @@ export class Http2SessionManager {
     newSession.on("connect", () => {
       if (!newSession.destroyed) newSession.setLocalWindowSize(H2_CONNECTION_WINDOW);
       // TCP and TLS together (and the tunnel, through a proxy): Node reports the session up once, after both.
-      if (times) {
-        const at = performance.now();
-        times.connect = at;
-        for (const phases of times.connecting.splice(0)) phases.mark("connect", at);
-      }
+      if (times) markConnected(times);
     });
 
     newSession.setTimeout(this.#idleTimeoutMs);
@@ -487,34 +583,12 @@ export class Http2SessionManager {
     // A closing session (GOAWAY, lifespan expiry, retire()) is out of the pool, so it cannot pin it, and Node cancels
     // every PING on it: it is never pinged nor killed here. Its streams keep their own timeouts, and closeAll() still
     // destroys it. A cancelled PING (ERR_HTTP2_PING_CANCEL, or a ping() that throws) proves nothing either way.
-    let pingUnanswered = false;
+    const ping = { unanswered: false };
     newSession.on("timeout", () => {
       if (heldStreams(newSession) === 0) return this.#destroySession(key, newSession);
-      if (!newSession.closed) {
-        if (pingUnanswered) {
-          if (!newSession.destroyed) newSession.destroy(incompleteResponse());
-          return;
-        }
-        pingUnanswered = true;
-        try {
-          newSession.ping((err) => {
-            if (!err || (err as NodeJS.ErrnoException).code === "ERR_HTTP2_PING_CANCEL") pingUnanswered = false;
-          });
-        } catch {
-          pingUnanswered = false;
-        }
-      }
+      if (!newSession.closed && !pingSession(newSession, ping)) return;
       newSession.setTimeout(this.#idleTimeoutMs);
     });
-
-    const entry: SessionEntry = {
-      session: newSession,
-      createdAt: Date.now(),
-      ips: addresses.map(({ address }) => address),
-    };
-    this.#sessions.set(key, entry);
-
-    return entry;
   }
 
   /**

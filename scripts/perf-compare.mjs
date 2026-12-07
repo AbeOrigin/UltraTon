@@ -62,7 +62,7 @@ const fmt = (ns) => (ns >= 1000 ? `${(ns / 1000).toFixed(2)} us` : `${ns.toFixed
 
 async function main() {
   if (process.argv.includes('--check')) {
-    for (const c of CASES) { const t = c.run(await load(root, c.file)); await t(); console.log(`ok  ${c.name}`); }
+    for (const c of CASES) { const t = c.run(await load(root, c.file), (f) => load(root, f)); await t(); console.log(`ok  ${c.name}`); }
     return;
   }
   const base = process.argv[2];
@@ -83,8 +83,8 @@ async function main() {
   try {
     for (const c of chosen) {
       let a, b;
-      try { a = await timer(c.run(await load(dir, c.file))); } catch { console.log(`${c.name}: not on the base (new), skipped`); continue; }
-      b = await timer(c.run(await load(root, c.file)));
+      try { a = await timer(c.run(await load(dir, c.file), (f) => load(dir, f))); } catch { console.log(`${c.name}: not on the base (new), skipped`); continue; }
+      b = await timer(c.run(await load(root, c.file), (f) => load(root, f)));
       const r = await measure(a, b, rounds);
       const slower = r.delta > threshold && r.delta > 2 * r.noise;
       const bad = slower && r.now - r.base >= minNs;
