@@ -33,6 +33,7 @@
     "health": "node scripts/code-health.mjs",
     "health:gate": "node scripts/health-gate.mjs",
     "health:report": "node scripts/health-report.mjs",
+    "perf:compare": "node scripts/perf-compare.mjs",
     "demo:http2:server": "node demo/http2.server.ts",
     "demo:http2:client": "node demo/http2.client.ts",
     "demo:server": "node demo/server.ts",
