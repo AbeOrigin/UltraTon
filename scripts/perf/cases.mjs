@@ -1,3 +1,5 @@
+import channels from 'node:diagnostics_channel';
+
 // What `npm run perf:compare` measures: one entry per exported function that a refactor of its file can slow down, with a
 // realistic input. `run(module)` builds the work once and returns the thunk to time (sync or async). An internal function
 // (`proxyOption`, `sanitizeHeaders`, `#send`) is measured through the exported function that calls it. Add an entry when you
@@ -44,4 +46,35 @@ export const CASES = [
         for await (const event of m.parseEventStream(reader, { maxEventSize: 1 << 20, idleMs: 0 })) void event;
       };
     } },
+  { name: 'resolveRetry', file: 'src/helpers/retry.ts', run: (m) => () => m.resolveRetry({ limit: 3 }, { statusCodes: [503] }, 'GET') },
+  { name: 'withRetry, answered at once', file: 'src/helpers/retry.ts',
+    run: (m) => { const retry = { limit: 2, statusCodes: [503], maxDelayMs: 1000 }; return () => m.withRetry(async () => ({ statusCode: 200, headers: {} }), retry, 5000, undefined); } },
+  { name: 'withRetry, one retry', file: 'src/helpers/retry.ts',
+    run: (m) => {
+      const retry = { limit: 2, statusCodes: [503], maxDelayMs: 1000 };
+      return () => { let n = 0; return m.withRetry(async () => ({ statusCode: n++ === 0 ? 503 : 200, headers: { 'retry-after': '0' } }), retry, 5000, undefined); };
+    } },
+  { name: 'frameBody, buffer and stream', file: 'src/helpers/request-body.ts',
+    run: (m) => { const stream = new m.StreamedBody((async function* () {})(), undefined); const buffer = Buffer.alloc(16); return () => { m.frameBody({ 'content-length': '9' }, buffer, true); m.frameBody({}, stream, true); }; } },
+  { name: 'StreamedBody.pump, two chunks', file: 'src/helpers/request-body.ts',
+    run: (m) => {
+      const sink = { destroyed: false, write: (_chunk, done) => { done(); return true; }, once() {}, off() {} };
+      return async () => { await new m.StreamedBody((async function* () { yield Buffer.alloc(1024); yield Buffer.alloc(1024); })(), undefined).pump(sink); };
+    } },
+  { name: 'TimingsCollector.snapshot', file: 'src/helpers/diagnostics.ts',
+    run: (m) => { const collector = new m.TimingsCollector(); const hop = collector.hop(); for (const phase of ['start', 'lookup', 'connect', 'secure', 'sent', 'response']) hop.mark(phase); collector.queued(1.5); return () => collector.snapshot(); } },
+  { name: 'observeRequest, with a subscriber', file: 'src/helpers/diagnostics.ts',
+    run: (m) => {
+      channels.subscribe('ultraton:request:start', () => {});
+      return () => m.observeRequest('GET', 'https://api.example.com/items;jsessionid=x?q=1')?.track(Promise.resolve({ statusCode: 200 }));
+    } },
+  { name: 'fetchWith, GET', file: 'src/helpers/fetch.ts',
+    run: (m) => {
+      const stream = async (url) => ({ statusCode: 200, headers: { 'content-type': 'text/plain', 'x-a': ['1', '2'] }, body: new ReadableStream({ start(c) { c.close(); } }), url, redirected: false });
+      return () => m.fetchWith(stream, 'https://api.example.com/items', { method: 'GET', headers: { accept: 'application/json' } });
+    } },
+  { name: 'UltraTonClient, constructor', file: 'src/http-client.ts',
+    run: (m) => () => new m.UltraTonClient({ baseUrl: 'https://93.184.216.34/v1', headers: { accept: 'application/json' }, retry: 2, timeoutMs: 5000 }) },
+  { name: 'UltraTonClient, explain a path under baseUrl', file: 'src/http-client.ts',
+    run: (m) => { const client = new m.UltraTonClient({ baseUrl: 'https://93.184.216.34/v1' }); return () => client.explain('items/42?x=1'); } },
 ];
