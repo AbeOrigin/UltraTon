@@ -65,8 +65,9 @@ details ul{margin:.4rem 0 .2rem 1.2rem}small,em{color:var(--mut)}em{margin-left:
 }
 
 function open(file) {
-  const [cmd, args] = process.platform === 'win32' ? ['cmd', ['/c', 'start', '""', file]] : [process.platform === 'darwin' ? 'open' : 'xdg-open', [file]];
-  spawn(cmd, args, { detached: true, stdio: 'ignore' }).unref();
+  // explorer.exe opens a file in its default app with no shell in between (cmd /c start would parse the path).
+  const cmd = process.platform === 'win32' ? 'explorer.exe' : process.platform === 'darwin' ? 'open' : 'xdg-open';
+  spawn(cmd, [file], { detached: true, stdio: 'ignore' }).unref();
 }
 
 function main() {
