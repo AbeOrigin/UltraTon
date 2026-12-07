@@ -34,14 +34,18 @@ export function resolveRetry(client: RetryInput | undefined, request: RetryInput
     // No prototype: a field neither sets must read as undefined, never as a polluted Object.prototype.limit/methods.
     const merged: RetryInput = Object.assign(Object.create(null), client, request);
     const limit = merged.limit ?? DEFAULT_LIMIT;
-    if (limit === 0 || !(merged.methods ?? DEFAULT_METHODS).includes(method)) return undefined;
-    return {
-        limit,
-        statusCodes: merged.statusCodes ?? DEFAULT_STATUS_CODES,
-        maxDelayMs: merged.maxDelayMs ?? DEFAULT_MAX_DELAY_MS,
-        onRetry: merged.onRetry,
-    };
+    if (limit === 0 || !retriesMethod(merged, method)) return undefined;
+    return withDefaults(merged, limit);
 }
+
+const retriesMethod = (merged: RetryInput, method: string): boolean => (merged.methods ?? DEFAULT_METHODS).includes(method);
+
+const withDefaults = (merged: RetryInput, limit: number): Retry => ({
+    limit,
+    statusCodes: merged.statusCodes ?? DEFAULT_STATUS_CODES,
+    maxDelayMs: merged.maxDelayMs ?? DEFAULT_MAX_DELAY_MS,
+    onRetry: merged.onRetry,
+});
 
 /** What a response must expose to be judged; a stream response's body is cancelled before the next attempt. */
 interface Attempted {
@@ -107,40 +111,80 @@ export async function withRetry<R extends Attempted>(
     signal: unknown,
 ): Promise<R> {
     const abortSignal = signal instanceof AbortSignal ? signal : undefined;
-    const configured = timeoutMs === undefined ? DEFAULT_TIMEOUT_MS : timeoutMs;
-    // A malformed timeoutMs is left for the engine to reject on the first attempt; 0 means no budget.
-    const budget = Number.isInteger(configured) && (configured as number) > 0 ? configured as number : 0;
+    const budget = retryBudget(timeoutMs);
     const started = Date.now();
     const left = () => budget - (Date.now() - started);
 
     for (let attempt = 0; ; attempt++) {
-        let response: R | undefined;
-        let error: unknown;
-        try {
-            if (attempt === 0 || budget === 0) {
-                response = await send();
-            } else {
-                if (left() <= 0) throw absoluteTimeout(budget);
-                response = await send(left());
-            }
-        } catch (err) {
-            // A later attempt ran on what was left of the budget: report the budget itself, as one request would.
-            if (attempt > 0 && err instanceof UltraTonNetworkError && err.code === 'ERR_ULTRATON_TIMEOUT') throw absoluteTimeout(budget);
-            if (attempt >= retry.limit || !isRetryable(err)) throw err;
-            error = err;
-        }
-        if (response && (attempt >= retry.limit || !retry.statusCodes.includes(response.statusCode))) return response;
+        const { response, error } = await tryAttempt(send, attempt, budget, left, retry);
+        const final = finalResponse(attempt, response, retry);
+        if (final) return final;
 
         const delayMs = delayBefore(attempt, response, retry);
-        if (delayMs === undefined || (budget > 0 && delayMs >= left())) {
-            if (response) return response;
-            throw error;
-        }
-        try {
-            retry.onRetry?.(response ? { attempt: attempt + 1, delayMs, statusCode: response.statusCode } : { attempt: attempt + 1, delayMs, error });
-        } finally {
-            await discard(response);
-        }
+        if (delayMs === undefined || cannotWait(delayMs, budget, left)) return stop(response, error);
+        await notifyRetry(retry, attempt, delayMs, response, error);
         await sleep(delayMs, abortSignal);
     }
+}
+
+/** The one budget of every attempt and wait. A malformed timeoutMs is left for the engine to reject on the first attempt; 0 means no budget. */
+function retryBudget(timeoutMs: unknown): number {
+    const configured = timeoutMs === undefined ? DEFAULT_TIMEOUT_MS : timeoutMs;
+    return Number.isInteger(configured) && (configured as number) > 0 ? configured as number : 0;
+}
+
+/** One attempt: its response, or the error that may be retried. Any other failure is final and thrown. */
+function tryAttempt<R extends Attempted>(
+    send: (timeoutMs?: number) => Promise<R>,
+    attempt: number,
+    budget: number,
+    left: () => number,
+    retry: Retry,
+): Promise<{ response?: R; error?: unknown }> {
+    const failed = (err: unknown) => {
+        assertRetriable(err, attempt, budget, retry);
+        return { error: err };
+    };
+    try {
+        return attemptOnce(send, attempt, budget, left).then(response => ({ response }), failed);
+    } catch (err) {
+        return Promise.resolve(failed(err));
+    }
+}
+
+/** The first attempt, and any when there is no budget, run as the request says; a later one gets what is left of the budget. */
+function attemptOnce<R>(send: (timeoutMs?: number) => Promise<R>, attempt: number, budget: number, left: () => number): Promise<R> {
+    if (attempt === 0 || budget === 0) return send();
+    if (left() <= 0) throw absoluteTimeout(budget);
+    return send(left());
+}
+
+/** @throws The error itself when it is final, or the budget's timeout when a later attempt ran on what was left of it. */
+function assertRetriable(err: unknown, attempt: number, budget: number, retry: Retry): void {
+    // A later attempt ran on what was left of the budget: report the budget itself, as one request would.
+    if (attempt > 0 && err instanceof UltraTonNetworkError && err.code === 'ERR_ULTRATON_TIMEOUT') throw absoluteTimeout(budget);
+    if (attempt >= retry.limit || !isRetryable(err)) throw err;
+}
+
+/** The response when it is the answer: the last attempt, or a status that is not retried. */
+const finalResponse = <R extends Attempted>(attempt: number, response: R | undefined, retry: Retry): R | undefined =>
+    response && (attempt >= retry.limit || !retry.statusCodes.includes(response.statusCode)) ? response : undefined;
+
+/** The wait would not fit in what is left of the budget. */
+const cannotWait = (delayMs: number, budget: number, left: () => number): boolean => budget > 0 && delayMs >= left();
+
+/** Gives up: with the response there is, else with the error that was being retried. */
+function stop<R>(response: R | undefined, error: unknown): R {
+    if (response) return response;
+    throw error;
+}
+
+/** Calls `onRetry`, then lets go of the response being retried, even when the hook throws. */
+function notifyRetry<R extends Attempted>(retry: Retry, attempt: number, delayMs: number, response: R | undefined, error: unknown): Promise<void> {
+    try {
+        retry.onRetry?.(response ? { attempt: attempt + 1, delayMs, statusCode: response.statusCode } : { attempt: attempt + 1, delayMs, error });
+    } catch (err) {
+        return discard(response).then(() => { throw err; });
+    }
+    return discard(response);
 }

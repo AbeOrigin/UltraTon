@@ -42,10 +42,12 @@ const discard = (body: ReadableStream<Uint8Array>) => body.cancel().catch(() => 
 
 const failed = (cause: unknown) => new TypeError('fetch failed', { cause });
 
+const isAsyncIterableBody = (body: unknown): boolean =>
+    typeof body === 'object' && body !== null && Symbol.asyncIterator in body &&
+    !(body instanceof Blob) && !(body instanceof FormData) && !(body instanceof URLSearchParams);
+
 const isStreamingBody = (body: unknown): body is ReadableStream<Uint8Array> | AsyncIterable<Uint8Array> =>
-    body instanceof ReadableStream ||
-    (typeof body === 'object' && body !== null && Symbol.asyncIterator in body &&
-        !(body instanceof Blob) && !(body instanceof FormData) && !(body instanceof URLSearchParams));
+    body instanceof ReadableStream || isAsyncIterableBody(body);
 
 /**
  * fetch() on top of `stream()`: the init is normalized through the platform's own Request (headers, and body types with
@@ -54,69 +56,114 @@ const isStreamingBody = (body: unknown): body is ReadableStream<Uint8Array> | As
  * UltraTon error as `cause`; an abort rejects with the signal's reason.
  */
 export async function fetchWith(
-    stream: (url: string, options: UltraTonStreamOptions) => Promise<UltraTonStreamResponse>,
+    stream: StreamFunction,
     input: string | URL | Request,
     init: RequestInit = {},
 ): Promise<Response> {
+    assertFetchInit(init);
+    const call = describeCall(input, init);
+    const { headers, body, redirect } = await normalize(call, init);
+    const res = await sendFetch(stream, call, headers, body, redirect);
+    await refuseRedirect(res, redirect);
+    return buildResponse(res, call.method);
+}
+
+type StreamFunction = (url: string, options: UltraTonStreamOptions) => Promise<UltraTonStreamResponse>;
+
+/** What `fetchWith` reads from its arguments, once. */
+interface FetchCall {
+    readonly base: Request | undefined;
+    readonly streamed: ReadableStream<Uint8Array> | AsyncIterable<Uint8Array> | undefined;
+    readonly url: string;
+    readonly signal: AbortSignal | undefined;
+    readonly method: string;
+}
+
+function assertFetchInit(init: unknown): void {
     if (typeof init !== 'object' || init === null) throw new TypeError("UltraTon: The fetch init must be an object.");
     for (const key of Object.keys(init)) {
         if (SUPPORTED.has(key) || IGNORED.has(key)) continue;
         throw new TypeError(`UltraTon: Unsupported fetch option '${key}'. Configure the connection on the UltraTonClient instead.`);
     }
+}
 
+function describeCall(input: string | URL | Request, init: RequestInit): FetchCall {
     const base = input instanceof Request ? input : undefined;
-    // A ReadableStream or async iterable from init, or a Request's own body (always a ReadableStream): sent as a stream.
-    const streamed = isStreamingBody(init.body) ? init.body : init.body === undefined && base?.body ? base.body : undefined;
-    const url = base ? base.url : input instanceof URL ? input.href : String(input);
-    // An explicit `signal: null` means no signal, as in fetch: only `undefined` falls back to the Request's.
-    const signal = init.signal !== undefined ? init.signal ?? undefined : base?.signal;
+    const streamed = streamedBody(init, base);
+    const url = urlOf(input, base);
+    const signal = signalOf(init, base);
     // Upper-cased like the other client methods (the platform would keep 'patch' as is, and warn about it).
     const method = String(init.method ?? base?.method ?? 'GET').toUpperCase();
+    return { base, streamed, url, signal, method };
+}
 
-    // The platform's Request does the WHATWG work: header normalization, and every body type with its content-type
-    // (a FormData's multipart boundary included), and the redirect mode is validated. A GET or HEAD with a body throws
-    // here, as fetch does.
-    const normalized = new Request('http://ultraton.invalid/', {
+// A ReadableStream or async iterable from init, or a Request's own body (always a ReadableStream): sent as a stream.
+const streamedBody = (init: RequestInit, base: Request | undefined) =>
+    isStreamingBody(init.body) ? init.body : init.body === undefined && base?.body ? base.body : undefined;
+
+const urlOf = (input: string | URL | Request, base: Request | undefined): string => base ? base.url : input instanceof URL ? input.href : String(input);
+
+// An explicit `signal: null` means no signal, as in fetch: only `undefined` falls back to the Request's.
+const signalOf = (init: RequestInit, base: Request | undefined): AbortSignal | undefined => init.signal !== undefined ? init.signal ?? undefined : base?.signal;
+
+/**
+ * The platform's Request does the WHATWG work: header normalization, and every body type with its content-type (a
+ * FormData's multipart boundary included), and the redirect mode is validated. A GET or HEAD with a body throws here,
+ * as fetch does.
+ */
+async function normalize(call: FetchCall, init: RequestInit) {
+    const normalized = new Request('http://ultraton.invalid/', requestInit(call, init));
+    const headers: Record<string, string> = {};
+    normalized.headers.forEach((value, name) => { headers[name] = value; });
+    const body = call.streamed ?? (normalized.body ? Buffer.from(await normalized.arrayBuffer()) : undefined);
+    return { headers, body, redirect: normalized.redirect };
+}
+
+function requestInit({ base, streamed, method }: FetchCall, init: RequestInit): RequestInit {
+    return {
         method,
         redirect: init.redirect ?? base?.redirect,
         headers: init.headers ?? base?.headers,
         // A streamed body goes to the client as is (it is read once, as it is sent): only its headers are normalized here.
         body: streamed === undefined && init.body !== undefined ? init.body : undefined,
-    });
-    const headers: Record<string, string> = {};
-    normalized.headers.forEach((value, name) => { headers[name] = value; });
-    const body = streamed ?? (normalized.body ? Buffer.from(await normalized.arrayBuffer()) : undefined);
-    const redirect = normalized.redirect;
+    };
+}
 
-    let res: UltraTonStreamResponse;
+async function sendFetch(stream: StreamFunction, call: FetchCall, headers: Record<string, string>, body: UltraTonStreamOptions['body'], redirect: RequestRedirect): Promise<UltraTonStreamResponse> {
     try {
-        res = await stream(url, {
-            method: method as UltraTonStreamMethod,
+        return await stream(call.url, {
+            method: call.method as UltraTonStreamMethod,
             headers,
             body,
-            signal: signal ?? undefined,
+            signal: call.signal ?? undefined,
             // Never retried: libraries that take a fetch bring their own retries, which would multiply with the client's.
             retry: 0,
             // 'follow' keeps the client's maxRedirects; 'manual' and 'error' see the 3xx itself.
             ...(redirect === 'follow' ? {} : { maxRedirects: 0 }),
         });
     } catch (err: unknown) {
-        if (err instanceof TypeError || (signal?.aborted && err === signal.reason)) throw err;
-        throw failed(err);
+        throw fetchFailure(err, call.signal);
     }
+}
 
+/** What a failed call rejects with: a TypeError and an abort as they are, anything else as `TypeError('fetch failed')`. */
+function fetchFailure(err: unknown, signal: AbortSignal | undefined): unknown {
+    if (err instanceof TypeError || (signal?.aborted && err === signal.reason)) return err;
+    return failed(err);
+}
+
+/** @throws {TypeError} `fetch failed` for a redirect when `redirect` is 'error'; the body is given up first. */
+async function refuseRedirect(res: UltraTonStreamResponse, redirect: RequestRedirect): Promise<void> {
     if (redirect === 'error' && HTTP_CODES_REDIRECTS.has(res.statusCode) && res.headers.location) {
         await discard(res.body);
         throw failed(new UltraTonRedirectError('UltraTon: Redirect not allowed (redirect: "error").'));
     }
+}
 
+async function buildResponse(res: UltraTonStreamResponse, method: string): Promise<Response> {
     const nullBody = NULL_BODY_STATUS.has(res.statusCode) || method === 'HEAD';
     try {
-        const responseHeaders = new Headers();
-        for (const [name, value] of Object.entries(res.headers)) {
-            if (value === undefined) continue;
-            for (const item of Array.isArray(value) ? value : [value]) responseHeaders.append(name, item);
-        }
+        const responseHeaders = toHeaders(res.headers);
         if (nullBody) await discard(res.body);
         return new UltraTonFetchResponse(nullBody ? null : res.body, { status: res.statusCode, headers: responseHeaders }, res.url, res.redirected);
     } catch (err: unknown) {
@@ -124,4 +171,17 @@ export async function fetchWith(
         await discard(res.body);
         throw failed(err);
     }
+}
+
+function toHeaders(source: UltraTonStreamResponse['headers']): Headers {
+    const headers = new Headers();
+    for (const [name, value] of Object.entries(source)) {
+        if (value === undefined) continue;
+        appendHeader(headers, name, value);
+    }
+    return headers;
+}
+
+function appendHeader(headers: Headers, name: string, value: string | string[]): void {
+    for (const item of Array.isArray(value) ? value : [value]) headers.append(name, item);
 }

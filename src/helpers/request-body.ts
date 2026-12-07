@@ -24,12 +24,14 @@ export const isSinkClosed = (err: unknown): boolean => err instanceof SinkClosed
 function discardSource(source: AsyncIterable<unknown>): void {
     if (source instanceof Readable) source.destroy();
     else if (source instanceof ReadableStream) source.cancel().catch(() => {});
-    else {
-        try {
-            void Promise.resolve(source[Symbol.asyncIterator]().return?.()).catch(() => {});
-        } catch {
-            // ponytail: a hostile iterator that throws here has nothing left to release.
-        }
+    else releaseIterator(source);
+}
+
+function releaseIterator(source: AsyncIterable<unknown>): void {
+    try {
+        void Promise.resolve(source[Symbol.asyncIterator]().return?.()).catch(() => {});
+    } catch {
+        // ponytail: a hostile iterator that throws here has nothing left to release.
     }
 }
 
@@ -71,43 +73,73 @@ export class StreamedBody {
         // ponytail: a stream is read once; retries skip it and a 307/308 is returned, so a second read is a bug here.
         if (this.#used) throw new TypeError('UltraTon: A streamed body can only be sent once.');
         this.#used = true;
-        // One shape to read and to destroy: fromWeb cancels a ReadableStream even mid-read, which its own iterator cannot.
-        const source = this.#source instanceof Readable ? this.#source
-            : this.#source instanceof ReadableStream ? Readable.fromWeb(this.#source as NodeReadableStream)
-            : Readable.from(this.#source);
-        let sinkClosed = sink.destroyed;
+        const source = readableOf(this.#source);
+        const gone = { closed: sink.destroyed };
         const stop = () => {
-            sinkClosed = true;
+            gone.closed = true;
             source.destroy();
         };
-        if (sinkClosed) stop();
+        if (gone.closed) stop();
         sink.once('close', stop);
         try {
-            let sent = 0;
-            for await (const chunk of source) {
-                const bytes: unknown = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
-                if (!(bytes instanceof Uint8Array)) {
-                    throw new TypeError(`UltraTon: A streamed body must yield Uint8Array or string chunks, received ${chunk === null ? 'null' : typeof chunk}.`);
-                }
-                sent += bytes.length;
-                if (this.limit !== undefined && sent > this.limit) throw requestBodyTooLarge(this.limit);
-                if (this.length !== undefined && sent > this.length) throw requestBodyLength(this.length);
-                if (bytes.length > 0) {
-                    await writeChunk(sink, bytes);
-                    afterWrite?.();
-                }
-            }
-            if (sinkClosed || sink.destroyed) throw ended();
-            if (this.length !== undefined && sent !== this.length) throw requestBodyLength(this.length);
+            const sent = await this.#write(source, sink, afterWrite);
+            this.#verify(sent, gone.closed || sink.destroyed);
         } catch (err: unknown) {
-            // Destroying the source to stop it ends its iteration with a premature-close error: that is the sink's doing.
-            throw sinkClosed && !(err instanceof SinkClosedError) ? ended(err) : err;
+            throw sinkFirst(gone.closed, err);
         } finally {
-            sink.off('close', stop);
-            // Left early (a limit, a bad chunk): the caller's stream must not stay open.
-            if (!source.readableEnded) source.destroy();
+            leave(sink, stop, source);
         }
     }
+
+    /** Writes each chunk of `source` to `sink`, checking the size as it goes. Resolves with the bytes sent. */
+    async #write(source: Readable, sink: BodySink, afterWrite?: () => void): Promise<number> {
+        let sent = 0;
+        for await (const chunk of source) {
+            const bytes = chunkBytes(chunk);
+            sent += bytes.length;
+            this.#checkSize(sent);
+            if (bytes.length === 0) continue;
+            await writeChunk(sink, bytes);
+            afterWrite?.();
+        }
+        return sent;
+    }
+
+    #checkSize(sent: number): void {
+        if (this.limit !== undefined && sent > this.limit) throw requestBodyTooLarge(this.limit);
+        if (this.length !== undefined && sent > this.length) throw requestBodyLength(this.length);
+    }
+
+    /** The body is over: the sink must still be there, and the stream must have yielded what `content-length` promised. */
+    #verify(sent: number, sinkGone: boolean): void {
+        if (sinkGone) throw ended();
+        if (this.length !== undefined && sent !== this.length) throw requestBodyLength(this.length);
+    }
+}
+
+/** One shape to read and to destroy: fromWeb cancels a ReadableStream even mid-read, which its own iterator cannot. */
+function readableOf(source: AsyncIterable<unknown>): Readable {
+    if (source instanceof Readable) return source;
+    if (source instanceof ReadableStream) return Readable.fromWeb(source as NodeReadableStream);
+    return Readable.from(source);
+}
+
+/** A chunk as bytes: a string is encoded. @throws {TypeError} For anything else that is not a Uint8Array. */
+function chunkBytes(chunk: unknown): Uint8Array {
+    const bytes: unknown = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
+    if (!(bytes instanceof Uint8Array)) {
+        throw new TypeError(`UltraTon: A streamed body must yield Uint8Array or string chunks, received ${chunk === null ? 'null' : typeof chunk}.`);
+    }
+    return bytes;
+}
+
+/** Destroying the source to stop it ends its iteration with a premature-close error: when the sink closed first, that is the sink's doing. */
+const sinkFirst = (closed: boolean, err: unknown): unknown => closed && !(err instanceof SinkClosedError) ? ended(err) : err;
+
+function leave(sink: BodySink, stop: () => void, source: Readable): void {
+    sink.off('close', stop);
+    // Left early (a limit, a bad chunk): the caller's stream must not stay open.
+    if (!source.readableEnded) source.destroy();
 }
 
 /** A streamed body: something to read with `for await` that is not one of the types sent as a whole. */
@@ -124,14 +156,12 @@ export const isStreamBody = (body: unknown): body is AsyncIterable<unknown> =>
  */
 export function frameBody(headers: Record<string, string | string[] | undefined>, body: Buffer | StreamedBody | undefined, chunked: boolean): void {
     delete headers['transfer-encoding'];
-    if (body === undefined) {
-        delete headers['content-length'];
-    } else if (body instanceof StreamedBody && body.length === undefined) {
-        delete headers['content-length'];
-        if (chunked) headers['transfer-encoding'] = 'chunked';
-    } else {
+    if (body !== undefined && body.length !== undefined) {
         headers['content-length'] = String(body.length);
+        return;
     }
+    delete headers['content-length'];
+    if (body !== undefined && chunked) headers['transfer-encoding'] = 'chunked';
 }
 
 /** Releases a caller's stream body that will never be sent (the request failed before it got to it). */
