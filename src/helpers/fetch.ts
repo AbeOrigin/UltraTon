@@ -50,6 +50,9 @@ function pullThrough(body: ReadableStream<Uint8Array>): ReadableStream<Uint8Arra
     }, { highWaterMark: 0 });
 }
 
+/** Where a clone keeps the Response its stream came from (see clone()). */
+const TEE_SOURCE = Symbol('ultraton.teeSource');
+
 /**
  * A Response whose json() strips `__proto__`, `constructor` and `prototype` keys at every depth, like UltraTon's own,
  * with the `url` and `redirected` only the platform's fetch can otherwise set. clone() keeps all three. Its body is
@@ -81,11 +84,9 @@ class UltraTonFetchResponse extends Response {
         const clone = new UltraTonFetchResponse(copy.body, { status: this.status, statusText: this.statusText, headers: this.headers }, this.url, this.redirected);
         // Node 22's undici cancels a Response's stream when that Response is collected: `copy` must live as long as
         // the stream it gave the clone, or the clone's body is cancelled behind its back.
-        clone.#teeSource = copy;
+        Object.defineProperty(clone, TEE_SOURCE, { value: copy });
         return clone;
     }
-
-    #teeSource: Response | undefined;
 }
 
 /** Gives a body up without letting its own error (the connection may have dropped) replace the one being reported. */
