@@ -15,6 +15,7 @@ import {
 import { isIP } from "node:net";
 import {
   assertAllowedIp,
+  assertProxyResolvedName,
   pinnedLookup,
   policyKey,
   type ReservedIpPolicy,
@@ -114,6 +115,17 @@ const bareHostOf = (hostname: string): string => {
   // URL.hostname keeps the brackets of an IPv6 literal ("[::1]"); DNS and SNI need the bare address.
   return bareHost.replace(/^\[|\]$/g, "");
 };
+
+/**
+ * Whether the target's addresses are looked up here: always, unless the proxy resolves names and `bareHost` is one (an
+ * IP literal is judged as itself). A name the proxy resolves is still refused when it is a loopback one the policy
+ * does not allow (see assertProxyResolvedName).
+ */
+function resolvesHere(proxy: ProxyConfig | undefined, bareHost: string, policy: ReservedIpPolicy): boolean {
+  if (proxy?.resolve !== "proxy" || isIP(bareHost) !== 0) return true;
+  assertProxyResolvedName(bareHost, policy);
+  return false;
+}
 
 /** Streams in flight per session, for `holdSession`. */
 const activeStreams = new WeakMap<ClientHttp2Session, number>();
@@ -430,7 +442,10 @@ export class Http2SessionManager {
     return entry;
   }
 
-  /** The addresses of the target, looked up and validated here unless the proxy resolves the name (an IP literal is still judged as itself). */
+  /**
+   * The addresses of the target, looked up and validated here unless the proxy resolves the name (an IP literal is still
+   * judged as itself). A name the proxy resolves is still refused when it is a loopback one the policy does not allow.
+   */
   async #resolveFor(
     target: URL,
     bareHost: string,
@@ -439,7 +454,7 @@ export class Http2SessionManager {
     times: AttemptTimes | undefined,
   ): Promise<{ resolveHere: boolean; addresses: Awaited<ReturnType<typeof resolveAndPinAll>> }> {
     const literal = isIP(bareHost) !== 0;
-    const resolveHere = proxy?.resolve !== "proxy" || literal;
+    const resolveHere = resolvesHere(proxy, bareHost, permitReservedIps);
     // Parsed, not compared as text: a scheme in any case ("HTTP://") is still plain http.
     const addresses = resolveHere
       ? await resolveAndPinAll(bareHost, permitReservedIps, this.#plainLoopbackOnly(target))

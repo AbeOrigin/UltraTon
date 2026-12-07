@@ -1,5 +1,5 @@
 import zlib from 'node:zlib';
-import { pipeline, Transform, type Readable } from 'node:stream';
+import { finished, pipeline, Transform, type Readable } from 'node:stream';
 import { SecureHttpError, UltraTonNetworkError } from '../errors.ts';
 import { incompleteResponse } from './response.ts';
 import { atLeastFixed, NODE_OCT_2026_FIXES } from './node-release.ts';
@@ -71,6 +71,81 @@ const decodeError = (err: unknown) => {
     return new UltraTonNetworkError(`UltraTon: Response body could not be decoded (${code}).`, { code, cause: err });
 };
 
+/**
+ * Chunks shorter than this are copied into a block rather than kept as views. A kept view costs ~100 bytes of heap (2.5 %
+ * at this size) and may hold the read buffer it came from; copying every chunk would copy each body twice (2x the time
+ * of a body read in 1-4 KiB chunks), so ordinary chunks of a few KiB and up are kept as they are.
+ */
+const COPY_BELOW = 4 * 1024;
+/** The block small chunks are copied into, at most. */
+const BLOCK_SIZE = 64 * 1024;
+
+/**
+ * Passes chunks on to `emit`, copying the small ones into blocks first: a server sending a body one byte per chunk
+ * (chunked encoding, DATA frames) would otherwise leave one Buffer view per byte, each holding ~100 bytes of heap and
+ * the socket's whole read buffer, so `maxBodySize` would bound the bytes but not the memory. One small chunk is held as
+ * it is until a second comes, so a small body in one chunk is never copied.
+ */
+class Coalescer {
+    readonly #blockSize: number;
+    readonly #emit: (chunk: Buffer) => void;
+    #pending: Buffer | undefined;
+    #block: Buffer | undefined;
+    #used = 0;
+
+    constructor(limit: number, emit: (chunk: Buffer) => void) {
+        this.#blockSize = Math.max(1, Math.min(BLOCK_SIZE, limit));
+        this.#emit = emit;
+    }
+
+    /** The bytes taken and not passed on yet. */
+    get held(): number {
+        return (this.#pending?.length ?? 0) + this.#used;
+    }
+
+    add(chunk: Buffer): void {
+        if (chunk.length >= COPY_BELOW) {
+            this.flush();
+            return this.#emit(chunk);
+        }
+        if (this.#pending === undefined && this.#used === 0) {
+            this.#pending = chunk;
+            return;
+        }
+        this.#copyPending();
+        this.#copy(chunk);
+    }
+
+    /** Passes on what is held: the small chunk as it is, or a copy of the block's bytes (the block is reused). */
+    flush(): void {
+        const pending = this.#pending;
+        this.#pending = undefined;
+        if (pending) this.#emit(pending);
+        if (this.#used === 0) return;
+        const bytes = Buffer.from(this.#block!.subarray(0, this.#used));
+        this.#used = 0;
+        this.#emit(bytes);
+    }
+
+    #copyPending(): void {
+        const pending = this.#pending;
+        this.#pending = undefined;
+        if (pending) this.#copy(pending);
+    }
+
+    /** Copies `chunk` into the block; a full block is passed on as it is and the rest goes into a new one. */
+    #copy(chunk: Buffer): void {
+        const block = (this.#block ??= Buffer.allocUnsafeSlow(this.#blockSize));
+        const copied = chunk.copy(block, this.#used);
+        this.#used += copied;
+        if (this.#used < block.length) return;
+        this.#block = undefined;
+        this.#used = 0;
+        this.#emit(block);
+        if (copied < chunk.length) this.#copy(chunk.subarray(copied));
+    }
+}
+
 export interface BodyReaderOptions {
     readonly maxBodySize: number;
     readonly contentEncoding: string | string[] | undefined;
@@ -93,6 +168,10 @@ export class BodyReader {
     readonly #options: BodyReaderOptions;
     readonly #codings: string[];
     readonly #chunks: Buffer[] = [];
+    /** The decoded bytes on their way to #chunks (unused with `discard`). */
+    readonly #kept: Coalescer;
+    /** The wire bytes on their way to the first decoder: one write per block, not one per chunk. */
+    #input?: Coalescer;
     #size = 0;
     #error?: Error;
     /** Too many content-encodings: reported only if a body actually arrives, so a 204/304/HEAD still resolves. */
@@ -103,6 +182,7 @@ export class BodyReader {
 
     constructor(options: BodyReaderOptions) {
         this.#options = options;
+        this.#kept = new Coalescer(options.maxBodySize, chunk => this.#chunks.push(chunk));
         const codings = options.decompress ? codingsFor(options.contentEncoding) : [];
         this.#codings = codings instanceof Error ? [] : codings;
         if (codings instanceof Error) this.#codingError = codings;
@@ -115,7 +195,7 @@ export class BodyReader {
 
     /** The decoded bytes held in memory now: `size` without `discard`, 0 with it. */
     get keptBytes(): number {
-        return this.#chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+        return this.#chunks.reduce((sum, chunk) => sum + chunk.length, this.#kept.held);
     }
 
     /** The error the body failed with, if any. */
@@ -136,7 +216,7 @@ export class BodyReader {
             if (!this.#collect(chunk)) throw this.#error;
             return;
         }
-        (this.#first ??= this.#start()).write(chunk);
+        (this.#input ??= this.#startInput()).add(chunk);
     }
 
     /**
@@ -145,11 +225,11 @@ export class BodyReader {
      */
     async end(): Promise<Buffer> {
         if (this.#destroyed) throw this.#error ?? new Error('UltraTon: BodyReader used after destroy().');
-        if (this.#first) {
-            this.#first.end();
-            await this.#done;
-        }
+        // A failed decoder is destroyed: nothing more is written to it.
         if (this.#error) throw this.#error;
+        await this.#endDecoding();
+        if (this.#error) throw this.#error;
+        this.#kept.flush();
         // With `discard` nothing was kept: concat's length would pad an empty list with zeros.
         return this.#options.discard ? Buffer.alloc(0) : Buffer.concat(this.#chunks, this.#size);
     }
@@ -166,8 +246,22 @@ export class BodyReader {
             this.#fail(this.#options.tooLarge());
             return false;
         }
-        if (!this.#options.discard) this.#chunks.push(chunk);
+        if (!this.#options.discard) this.#kept.add(chunk);
         return true;
+    }
+
+    /** Writes what is held for the first decoder, ends it and waits for the last decoded bytes; nothing to do for identity. */
+    async #endDecoding(): Promise<void> {
+        if (!this.#first) return;
+        this.#input!.flush();
+        this.#first.end();
+        await this.#done;
+    }
+
+    /** The first decoder, fed through a Coalescer: a 1-byte write would queue ~100 bytes of heap in zlib. */
+    #startInput(): Coalescer {
+        const first = (this.#first = this.#start());
+        return new Coalescer(this.#options.maxBodySize, chunk => first.write(chunk));
     }
 
     #fail(err: Error): Error {
@@ -184,7 +278,7 @@ export class BodyReader {
             if (this.#error || this.#destroyed) return;
             this.#size += chunk.length;
             // Decoded bytes are counted either way; with `discard` none is kept (as in #collect).
-            if (!this.#options.discard) this.#chunks.push(chunk);
+            if (!this.#options.discard) this.#kept.add(chunk);
         });
         this.#done = new Promise<void>(resolve => {
             pipeline(stages, (err?: Error | null) => {
@@ -261,6 +355,52 @@ export interface BodyStreamOptions {
     readonly verifyEnd?: () => Error | undefined;
     /** Called once when the source has ended, with verifyEnd's verdict (an HTTP/2 upload still open can be ended then). */
     readonly onSourceEnd?: (error: Error | undefined) => void;
+}
+
+/** What is known of a body stream: its wire source (see whenSourceDone), and how to give it up (see trackedBody). */
+export interface TrackedBody {
+    readonly source: Readable | undefined;
+    /** Gives the body up as its cancel() does (the connection closed, the HTTP/2 stream reset), without referring to it. */
+    readonly abandon: () => void;
+    /**
+     * Whether the engine refers to the stream for as long as its connection is open (createBodyStream's own): it is
+     * then never garbage collected before the server closes, and a FinalizationRegistry must watch another object.
+     */
+    readonly engineHeld: boolean;
+}
+
+/** Each body createBodyStream returned, or that wraps one (trackWrapper). */
+const tracked = new WeakMap<ReadableStream<Uint8Array>, TrackedBody>();
+
+/**
+ * Calls `listener` once the wire source of `body` (a stream createBodyStream returned) has ended, failed or closed:
+ * its connection (HTTP/1) or stream (HTTP/2) is then free, whatever is still buffered for the consumer. Does nothing
+ * for any other stream.
+ */
+export function whenSourceDone(body: ReadableStream<Uint8Array>, listener: () => void): void {
+    const source = tracked.get(body)?.source;
+    if (source) finished(source, { writable: false }, () => listener());
+}
+
+/**
+ * What is known of `body`, for a FinalizationRegistry (which may not hold the stream it watches) to give it up once
+ * it is garbage collected unread. `undefined` for a stream that neither createBodyStream nor trackWrapper made.
+ */
+export function trackedBody(body: ReadableStream<Uint8Array>): TrackedBody | undefined {
+    return tracked.get(body);
+}
+
+/** Records `wrapper`, a stream built around `inner` that no engine refers to: abandoning it abandons `inner`, then runs `also`. */
+export function trackWrapper(wrapper: ReadableStream<Uint8Array>, inner: ReadableStream<Uint8Array>, also: () => void): void {
+    const innerAbandon = tracked.get(inner)?.abandon;
+    tracked.set(wrapper, {
+        source: undefined,
+        engineHeld: false,
+        abandon: () => {
+            innerAbandon?.();
+            also();
+        },
+    });
 }
 
 /**
@@ -341,7 +481,7 @@ export function createBodyStream(o: BodyStreamOptions): ReadableStream<Uint8Arra
         return Promise.race([next, idle]).finally(() => clearTimeout(timer));
     };
 
-    return new ReadableStream<Uint8Array>({
+    const body = new ReadableStream<Uint8Array>({
         async pull(controller) {
             try {
                 const next = await whileWaiting(iterator.next());
@@ -357,11 +497,15 @@ export function createBodyStream(o: BodyStreamOptions): ReadableStream<Uint8Arra
                 controller.error(error);
             }
         },
-        cancel() {
-            settled = true;
-            stopListening();
-            forced ??= { error: undefined };
-            out.destroy();
-        },
+        cancel: () => abandon(),
     }, { highWaterMark: 0 });
+    // Refers to the pipeline, never to `body`: it can be called once `body` itself is garbage collected.
+    const abandon = () => {
+        settled = true;
+        stopListening();
+        forced ??= { error: undefined };
+        out.destroy();
+    };
+    tracked.set(body, { source: o.source, abandon, engineHeld: true });
+    return body;
 }

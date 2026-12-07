@@ -1,6 +1,7 @@
 import dnsPromises from 'node:dns/promises';
 import { BlockList, isIP, type LookupFunction } from 'node:net';
 import { SecureHttpError, UltraTonNetworkError } from '../errors.ts';
+import { isLoopbackHost } from '../helpers/url-parser.ts';
 
 const reservedIps = new BlockList();
 
@@ -35,6 +36,7 @@ for (const [network, prefix] of reservedIpv4Ranges) {
 for (const [network, prefix] of [
     ['::', 96],            // Unspecified, loopback and IPv4-compatible (::7f00:1)
     ['64:ff9b:1::', 48],   // Local-use NAT64 (RFC 8215): targets non-global IPv4 by definition
+    ['::ffff:0:0:0', 96],  // IPv4-translated (SIIT, RFC 2765): reaches an IPv4 through a translator, never public here
     ['100::', 64],         // Discard-only
     ['2001:db8::', 32],    // Documentation
     ['3fff::', 20],        // Documentation (RFC 9637)
@@ -195,26 +197,33 @@ export function ipv6Groups(ip: string): number[] | undefined {
 }
 
 /**
- * The IPv4 an IPv6 address carries in its low 32 bits, for the four embedding forms: IPv4-mapped (::ffff:0:0/96),
- * IPv4-compatible (::/96), NAT64 (64:ff9b::/96) and local-use NAT64 (64:ff9b:1::/48). `undefined` for any other IPv6.
+ * The IPv4 an IPv6 address carries in its low 32 bits, for the embedding forms: IPv4-mapped (::ffff:0:0/96),
+ * IPv4-translated (::ffff:0:0:0/96), IPv4-compatible (::/96), NAT64 (64:ff9b::/96) and local-use NAT64 in its /96 form
+ * (64:ff9b:1::/96). `undefined` for any other IPv6, the rest of 64:ff9b:1::/48 included: its low 32 bits embed an
+ * IPv4 only with a /96 prefix, so any other address of it is judged by the IPv6 rules (fail closed).
  * `::` and `::1` are the unspecified and loopback addresses, not IPv4-compatible ones, so they stay native IPv6.
  */
 function embeddedIpv4(groups: number[]): string | undefined {
-    const embeds = isIpv4Mapped(groups) || isIpv4Compatible(groups) || isNat64(groups);
-    return embeds ? `${groups[6] >> 8}.${groups[6] & 255}.${groups[7] >> 8}.${groups[7] & 255}` : undefined;
+    return embedsIpv4(groups) ? `${groups[6] >> 8}.${groups[6] & 255}.${groups[7] >> 8}.${groups[7] & 255}` : undefined;
 }
+
+const embedsIpv4 = (groups: number[]): boolean =>
+    isIpv4Mapped(groups) || isIpv4Translated(groups) || isIpv4Compatible(groups) || isNat64(groups);
 
 const zeros = (groups: number[], from: number, to: number): boolean => groups.slice(from, to).every(group => group === 0);
 
 /** ::ffff:0:0/96 */
 const isIpv4Mapped = (groups: number[]): boolean => zeros(groups, 0, 5) && groups[5] === 0xffff;
 
+/** ::ffff:0:0:0/96 */
+const isIpv4Translated = (groups: number[]): boolean => zeros(groups, 0, 4) && groups[4] === 0xffff && groups[5] === 0;
+
 /** ::/96, without `::` and `::1` (the unspecified and loopback addresses). */
 const isIpv4Compatible = (groups: number[]): boolean => zeros(groups, 0, 6) && !(groups[6] === 0 && groups[7] <= 1);
 
-/** 64:ff9b::/96 and the local-use 64:ff9b:1::/48. */
+/** 64:ff9b::/96 and the /96 form of the local-use 64:ff9b:1::/48 (64:ff9b:1::/96). */
 const isNat64 = (groups: number[]): boolean =>
-    groups[0] === 0x64 && groups[1] === 0xff9b && (zeros(groups, 2, 6) || groups[2] === 1);
+    groups[0] === 0x64 && groups[1] === 0xff9b && (zeros(groups, 2, 6) || (groups[2] === 1 && zeros(groups, 3, 6)));
 
 /**
  * An address is judged by exactly one family, so a rule of one family never widens into the other: native IPv4 by the
@@ -243,14 +252,32 @@ function allowedByList(ip: string, list: readonly string[], hostname?: string): 
  * The message names neither the IP nor the hostname, so it cannot be used to probe the internal network.
  */
 export function assertAllowedIp(ip: string, policy: ReservedIpPolicy, hostname?: string): void {
-    if (policy === true || !isReservedIp(ip)) return;
-    if (typeof policy !== 'boolean' && policy.length > 0 && allowedByList(ip, policy, hostname)) return;
+    if (!isReservedIp(ip) || permits(policy, ip, hostname)) return;
+    throw reservedIpError();
+}
 
-    throw new SecureHttpError(
-        'UltraTon: Target resolves to a prohibited internal/reserved network IP. ' +
-        'To allow internal targets set permitReservedIps (true or an allowlist of IPs, CIDRs or hostnames).',
-        { code: 'ERR_ULTRATON_RESERVED_IP' }
-    );
+/** Whether `policy` allows the reserved `ip` (reached through `hostname`). */
+const permits = (policy: ReservedIpPolicy, ip: string, hostname?: string): boolean =>
+    policy === true || (typeof policy !== 'boolean' && policy.length > 0 && allowedByList(ip, policy, hostname));
+
+const reservedIpError = () => new SecureHttpError(
+    'UltraTon: Target resolves to a prohibited internal/reserved network IP. ' +
+    'To allow internal targets set permitReservedIps (true or an allowlist of IPs, CIDRs or hostnames).',
+    { code: 'ERR_ULTRATON_RESERVED_IP' }
+);
+
+/**
+ * Throws, as for a reserved IP, for a loopback name that the proxy would resolve (`resolve: 'proxy'`, `socks5h:`).
+ * Nothing is looked up here then, but `localhost` and `*.localhost` (RFC 6761, trailing dots included) are loopback
+ * by definition: the proxy would connect to its own loopback, a door 127.0.0.1 and [::1] do not open. Such a name is
+ * allowed only when the policy allows loopback: `true`, an entry covering 127.0.0.1 or ::1, or the name itself (no
+ * trailing dot). Any other name, and every IP literal (judged as itself by assertAllowedIp), passes.
+ */
+export function assertProxyResolvedName(host: string, policy: ReservedIpPolicy): void {
+    const name = host.toLowerCase().replace(/\.+$/, '');
+    if (isIP(name) !== 0 || !isLoopbackHost(name)) return;
+    if (permits(policy, '127.0.0.1', name) || permits(policy, '::1', name)) return;
+    throw reservedIpError();
 }
 
 /** One validated address, in the shape `dns.lookup(..., { all: true })` and a socket `lookup` callback use. */

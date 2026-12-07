@@ -1,10 +1,10 @@
 import { IncomingMessage, ClientRequest } from "node:http";
-import { absoluteTimeout, bodyTooLarge, clientClosed, idleTimeout, remainingBudget, toNetworkError } from "../errors.ts";
+import { absoluteTimeout, bodyTooLarge, clientClosed, idleTimeout, remainingBudget, toNetworkError, UltraTonNetworkError } from "../errors.ts";
 import { buildSafeRequestOptions } from "../helpers/request-options.ts";
 import { parseSafeUrl } from "../helpers/url-parser.ts";
 import type { ResolvedRequestOptions, SecureUltraTonRequestOptions, TlsOptions } from "../types/request-options.types.ts";
 import type { UltraTonRedirect, UltraTonResponse, UltraTonStreamResponse } from "../types/request-response.ts";
-import { assertAllowedIp, policyKey, resolveAndPinAll } from "../security/dns-pinner.ts";
+import { assertAllowedIp, assertProxyResolvedName, policyKey, resolveAndPinAll } from "../security/dns-pinner.ts";
 import type { ReservedIpPolicy } from "../security/dns-pinner.ts";
 import * as http from 'node:http';
 import * as https from 'node:https';
@@ -95,6 +95,15 @@ interface HopState {
 /** The hostname of a URL without the brackets of an IPv6 literal, so that it parses as an IP. Names pass through. */
 const bareHostname = (urlObj: URL): string => urlObj.hostname.replace(/^\[|\]$/g, '');
 
+/**
+ * A target tunnelled through `proxy`: one the proxy protocol can carry and, when the proxy resolves names, not a
+ * loopback name (`localhost`, `*.localhost`) the policy refuses: the proxy would reach its own loopback with it.
+ */
+function assertProxyTarget(proxy: ProxyConfig, host: string, policy: ReservedIpPolicy): void {
+    assertTunnelable(proxy, host);
+    if (proxy.resolve === 'proxy') assertProxyResolvedName(host, policy);
+}
+
 /** A streamed body cannot be sent again: a 307/308 is returned to the caller instead of being followed. */
 const canFollow = (state: HopState, status: number): boolean =>
     state.followRedirects && !(state.body instanceof StreamedBody && (status === 307 || status === 308));
@@ -116,6 +125,25 @@ const stopUpload = (req: ClientRequest, body: Buffer | StreamedBody | undefined)
 
 const tunnelSignalOf = (hop: AbortController | undefined, signal: AbortSignal | undefined): AbortSignal | undefined =>
     hop && signal ? AbortSignal.any([hop.signal, signal]) : hop?.signal;
+
+/**
+ * A 101 to a request that asked for no upgrade: a protocol violation (RFC 9110 section 15.2.2) Node does not report
+ * (with no 'upgrade' listener it destroys the socket and emits neither 'response' nor 'error'). Not retried.
+ */
+const unexpectedUpgrade = () =>
+    new UltraTonNetworkError('UltraTon: Connection failed (HPE_INVALID_STATUS).', { code: 'HPE_INVALID_STATUS' });
+
+/**
+ * `hop`, bounded by `signal` whatever Node's request state: `abort` runs when the caller aborts while the hop is
+ * pending. The listener is removed once the hop settles, so a long-lived signal does not collect one per request.
+ */
+function boundBySignal(hop: Promise<HopOutcome>, signal: AbortSignal | undefined, abort: () => void): Promise<HopOutcome> {
+    if (!signal) return hop;
+    signal.addEventListener('abort', abort, { once: true });
+    const off = () => signal.removeEventListener('abort', abort);
+    hop.then(off, off);
+    return hop;
+}
 
 /** What the diagnostics events need of the socket of a hop: when it connected, was secured, and the request sent. */
 function watchPhases(req: ClientRequest, phases: HopTimings): void {
@@ -286,7 +314,8 @@ export class Http1Engine {
         phases?: HopTimings,
         upgrade?: boolean
     ): Promise<HopOutcome> {
-        return new Promise((resolve, reject) => {
+        let abort = (): void => undefined;
+        const outcome = new Promise<HopOutcome>((resolve, reject) => {
             // The body dictates the framing (see frameBody); chunked is set here so Node frames it that way for every method.
             const headers = { ...reqOpts.headers };
             frameBody(headers, body, true);
@@ -307,13 +336,18 @@ export class Http1Engine {
             this.#armTimer(req, state, currentTimeoutMs);
             // Only while someone listens to the diagnostics events (see observeRequest): otherwise no listener is added.
             if (phases) watchPhases(req, phases);
-            if (upgrade) req.on('upgrade', (res: IncomingMessage, socket: Duplex, head: Buffer) => this.#onUpgrade(req, state, res, socket, head));
+            // Without a listener of its own, a 101 to an ordinary request would leave it pending forever (see unexpectedUpgrade).
+            req.on('upgrade', upgrade
+                ? (res: IncomingMessage, socket: Duplex, head: Buffer) => this.#onUpgrade(req, state, res, socket, head)
+                : (_res: IncomingMessage, socket: Duplex) => this.#unaskedUpgrade(req, state, socket));
+            abort = () => this.#onAbort(req, state);
             req.on('response', (res: IncomingMessage) => this.#onResponse(req, state, res));
             state.onSocketTimeout = () => this.#onSocketTimeout(req, state);
             req.on('timeout', state.onSocketTimeout);
             req.on('error', (err: Error) => this.#onError(req, state, err));
             this.#sendBody(req, state);
         });
+        return boundBySignal(outcome, reqOpts.signal, () => abort());
     }
 
     #transportFor(urlObj: URL): typeof https.request | typeof http.request {
@@ -333,6 +367,9 @@ export class Http1Engine {
             signal: reqOpts.signal,
             ...(hop ? { [kTunnelSignal]: tunnelSignalOf(hop, reqOpts.signal) } : {}),
             servername: isIP(bare) === 0 ? bare : '',
+            // The strict parser whatever the process flags: a NODE_OPTIONS=--insecure-http-parser would otherwise accept
+            // smuggling shapes (Transfer-Encoding with Content-Length, bare LF, obs-fold) on every response.
+            insecureHTTPParser: false,
             headers,
             timeout: reqOpts.socketTimeoutMs,
             agent: this.#agentFor(reqOpts.permitReservedIps, urlObj.protocol),
@@ -376,6 +413,23 @@ export class Http1Engine {
         clearTimeout(state.timer);
         req.off('timeout', state.onSocketTimeout);
         state.resolve({ statusCode: res.statusCode as number, headers: res.headers, data: Buffer.alloc(0), isRedirect: false, socket, head });
+    }
+
+    /** A 101 the request did not ask for: the socket Node handed over is destroyed, the hop fails. */
+    #unaskedUpgrade(req: ClientRequest, state: HopState, socket: Duplex): void {
+        socket.destroy();
+        req.destroy();
+        clearTimeout(state.timer);
+        state.hop?.abort();
+        state.reject(unexpectedUpgrade());
+    }
+
+    /** The caller aborted: the hop settles with the signal's reason even when Node has stopped reporting on the request. */
+    #onAbort(req: ClientRequest, state: HopState): void {
+        state.hop?.abort();
+        req.destroy();
+        clearTimeout(state.timer);
+        state.reject(state.reqOpts.signal?.reason);
     }
 
     #onResponse(req: ClientRequest, state: HopState, res: IncomingMessage): void {
@@ -503,7 +557,7 @@ export class Http1Engine {
     /**
      * The checks every hop passes before anything is resolved or opened: a closed engine, an aborted signal (its reason
      * is thrown), the URL, a reserved IP literal (Node never calls `lookup` for one, so the DNS pinner cannot guard it)
-     * and, through a proxy, whether the target can be tunnelled.
+     * and, through a proxy, whether the target can be tunnelled (and, when the proxy resolves it, is not a refused loopback name).
      */
     #hopTarget(url: string, reqOpts: SecureUltraTonRequestOptions): URL {
         if (this.#closed) throw clientClosed();
@@ -513,7 +567,7 @@ export class Http1Engine {
         // For a literal the "hostname" is the literal itself, which no hostname entry of an allowlist can match.
         const bare = bareHostname(urlObj);
         assertAllowedIp(bare, reqOpts.permitReservedIps, bare);
-        if (this.#proxy && urlObj.protocol === 'https:') assertTunnelable(this.#proxy, bare);
+        if (this.#proxy && urlObj.protocol === 'https:') assertProxyTarget(this.#proxy, bare, reqOpts.permitReservedIps);
         return urlObj;
     }
 

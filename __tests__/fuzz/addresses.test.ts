@@ -5,7 +5,7 @@
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { isReservedIp } from '../../src/security/dns-pinner.ts';
+import { assertAllowedIp, isReservedIp } from '../../src/security/dns-pinner.ts';
 import { isLooseIpv4 } from '../../src/agents.ts';
 import { forAll, type Rand } from './fuzz.ts';
 import { spellIpv6 } from './generators.ts';
@@ -42,6 +42,39 @@ describe('fuzz: 6to4 and Teredo', () => {
     it('a 6to4 or Teredo address is reserved exactly when an IPv4 it carries is', async () => {
         await forAll(tunnelled, ({ text, expected }) => {
             assert.equal(isReservedIp(text), expected, text);
+        });
+    });
+});
+
+/** An address of local-use NAT64 (64:ff9b:1::/48) outside its /96 form, and an IPv4 entry its low 32 bits fall in. */
+function localUseNat64(r: Rand): { text: string; entry: string } {
+    const v4 = ipv4(r);
+    // At least one of groups 3 to 5 is not zero: not the /96 form, so the low 32 bits are no embedded IPv4.
+    const middle = [r.int(65536), r.int(65536), r.int(65536)];
+    middle[r.int(3)] = 1 + r.int(65535);
+    const groups = [0x64, 0xff9b, 1, ...middle, v4.high, v4.low];
+    return { text: spellIpv6(r, groups), entry: r.chance(0.5) ? `${v4.text}/32` : '0.0.0.0/0' };
+}
+
+/** An IPv4-translated (SIIT, ::ffff:0:0:0/96) address of any IPv4, and the IPv4 it carries. */
+function translated(r: Rand): { text: string; v4: string } {
+    const v4 = ipv4(r);
+    return { text: spellIpv6(r, [0, 0, 0, 0, 0xffff, 0, v4.high, v4.low]), v4: v4.text };
+}
+
+describe('fuzz: local-use NAT64 and IPv4-translated', () => {
+    it('a local-use NAT64 address outside the /96 form is never covered by an IPv4 entry', async () => {
+        await forAll(localUseNat64, ({ text, entry }) => {
+            assert.equal(isReservedIp(text), true, text);
+            assert.throws(() => assertAllowedIp(text, [entry]), undefined, `${entry} must not cover ${text}`);
+        });
+    });
+
+    it('an IPv4-translated address is always reserved, covered by the IPv4 it carries and never by ::/0', async () => {
+        await forAll(translated, ({ text, v4 }) => {
+            assert.equal(isReservedIp(text), true, text);
+            assert.throws(() => assertAllowedIp(text, ['::/0']), undefined, `::/0 must not cover ${text}`);
+            assert.doesNotThrow(() => assertAllowedIp(text, [v4]), `${v4} must cover ${text}`);
         });
     });
 });

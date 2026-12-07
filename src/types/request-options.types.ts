@@ -115,7 +115,7 @@ export interface UltraTonRequestOptions {
 
     /**
      * Which of your headers follow a redirect to another origin. `'all'` (default): everything but `authorization`,
-     * `cookie`, `proxy-authorization`, `host` and `auth`, as `fetch`, got and axios do. `'safe'`: only `accept`,
+     * `cookie`, `proxy-authorization`, `host` and `auth`, as `fetch`, got and axios do; headers that a `headers` function returned are also dropped on a hop to another origin. `'safe'`: only `accept`,
      * `accept-encoding`, `accept-language`, `user-agent`, `content-type` and `content-length`, so an `x-api-key` or any
      * other custom header stays behind and a server that redirects cannot send it elsewhere. A redirect on the same
      * origin always keeps every header. Anything else throws a `TypeError`.
@@ -429,7 +429,7 @@ export interface UltraTonClientOptions {
      * redirect); the rest wait in a queue, in order. An integer from 1; unset, no limit. The wait counts against
      * `timeoutMs`: a call still queued when it runs out rejects with `ERR_ULTRATON_TIMEOUT` without connecting (with
      * `timeoutMs: 0` it waits as long as it takes). An abort takes a call out of the queue, and `close()` rejects every
-     * queued call. A `stream()` (and so `fetch()`) holds its slot until its body ends, fails or is cancelled. Retries
+     * queued call. A `stream()` (and so `fetch()`) holds its slot until its body has arrived, fails or is cancelled. Retries
      * and redirects run on the slot of their call. A variant made with `extend()` has a counter of its own.
      */
     readonly maxConcurrency?: number;

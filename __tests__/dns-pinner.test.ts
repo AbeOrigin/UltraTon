@@ -2,7 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import dnsPromises from 'node:dns/promises';
 
-import { assertAllowedIp, isLoopbackIp, isReservedIp, policyKey, resolveAndPinAll } from '../src/security/dns-pinner.ts';
+import { assertAllowedIp, assertProxyResolvedName, isLoopbackIp, isReservedIp, policyKey, resolveAndPinAll } from '../src/security/dns-pinner.ts';
 import { SecureHttpError } from '../src/errors.ts';
 
 describe('DNS Pinner Security Validation (Dual-Stack SSRF Mitigation)', () => {
@@ -197,8 +197,9 @@ describe('Reserved-IP policy (allowlist form of permitReservedIps)', () => {
         assert.throws(() => assertAllowedIp('fd00::1', ['fe80::/10']), SecureHttpError);
     });
 
-    // An IPv6 address that embeds an IPv4 in its low 32 bits (mapped ::ffff:0:0/96, compatible ::/96, NAT64 64:ff9b::/96
-    // and 64:ff9b:1::/48) is judged only by that IPv4 against the IPv4 entries; IPv6 entries never cover it.
+    // An IPv6 address that embeds an IPv4 in its low 32 bits (mapped ::ffff:0:0/96, translated ::ffff:0:0:0/96,
+    // compatible ::/96, NAT64 64:ff9b::/96 and local-use 64:ff9b:1::/96) is judged only by that IPv4 against the IPv4
+    // entries; IPv6 entries never cover it.
     const embeddingForms = [
         // [address, the IPv4 it embeds]
         ['::ffff:169.254.169.254', '169.254.169.254'],
@@ -454,5 +455,55 @@ describe('6to4 and Teredo addresses are judged by the IPv4 they carry', () => {
         t.mock.method(dnsPromises, 'lookup', async () => [{ address: '2002:a9fe:a9fe::1', family: 6 }]);
         await assert.rejects(() => resolveAndPinAll('rebind.example'), (err: unknown) =>
             err instanceof SecureHttpError && err.code === 'ERR_ULTRATON_RESERVED_IP');
+    });
+});
+
+describe('local-use NAT64 and IPv4-translated (SIIT) addresses', () => {
+    it('64:ff9b:1::/48 embeds an IPv4 only in its /96 form; any other address of it needs an IPv6 entry', () => {
+        // Bits 48-95 are not zero: the low 32 bits are not an embedded IPv4 the IPv4 entries may judge.
+        assert.throws(() => assertAllowedIp('64:ff9b:1:7f00:0:100:a00:1', ['10.0.0.0/8']), SecureHttpError);
+        assert.throws(() => assertAllowedIp('64:ff9b:1:0:0:1:a00:1', ['10.0.0.1']), SecureHttpError);
+        assert.doesNotThrow(() => assertAllowedIp('64:ff9b:1:7f00:0:100:a00:1', ['64:ff9b:1::/48']));
+        // The /96 form is still judged by the IPv4 it carries.
+        assert.doesNotThrow(() => assertAllowedIp('64:ff9b:1::a00:1', ['10.0.0.0/8']));
+        assert.equal(isReservedIp('64:ff9b:1:7f00:0:100:a00:1'), true);
+    });
+
+    it('::ffff:0:0:0/96 (IPv4-translated) is reserved and judged by the IPv4 it carries, never by an IPv6 entry', () => {
+        for (const ip of ['::ffff:0:7f00:1', '::ffff:0:127.0.0.1', '0:0:0:0:ffff:0:a9fe:a9fe', '::ffff:0:808:808']) {
+            assert.equal(isReservedIp(ip), true, `${ip} must be reserved`);
+            assert.throws(() => assertAllowedIp(ip, ['::/0']), SecureHttpError, `::/0 must not cover ${ip}`);
+            assert.throws(() => assertAllowedIp(ip, false), SecureHttpError);
+        }
+        assert.doesNotThrow(() => assertAllowedIp('::ffff:0:7f00:1', ['127.0.0.1']));
+        assert.throws(() => assertAllowedIp('::ffff:0:7f00:1', ['10.0.0.0/8']), SecureHttpError);
+    });
+});
+
+describe('assertProxyResolvedName: loopback names the proxy would resolve', () => {
+    const refused = (fn: () => void) => assert.throws(fn, (err: unknown) =>
+        err instanceof SecureHttpError && err.code === 'ERR_ULTRATON_RESERVED_IP');
+
+    it('refuses localhost, *.localhost and their trailing-dot spellings under the default policy', () => {
+        for (const host of ['localhost', 'localhost.', 'metadata.localhost', 'a.b.localhost.', 'LOCALHOST', 'localhost..']) {
+            refused(() => assertProxyResolvedName(host, false));
+            refused(() => assertProxyResolvedName(host, []));
+            refused(() => assertProxyResolvedName(host, ['10.0.0.0/8', 'other.internal']));
+        }
+    });
+
+    it('allows them when the policy allows loopback or names the host', () => {
+        for (const host of ['localhost', 'localhost.', 'api.localhost']) {
+            assert.doesNotThrow(() => assertProxyResolvedName(host, true));
+            assert.doesNotThrow(() => assertProxyResolvedName(host, ['127.0.0.0/8']));
+            assert.doesNotThrow(() => assertProxyResolvedName(host, ['::1']));
+            assert.doesNotThrow(() => assertProxyResolvedName(host, [host.replace(/\.$/, '')]));
+        }
+    });
+
+    it('lets any other name and every IP literal through (literals are judged as themselves elsewhere)', () => {
+        for (const host of ['public.example', 'localhost.example', 'notlocalhost', '127.0.0.1', '::1', '10.0.0.1']) {
+            assert.doesNotThrow(() => assertProxyResolvedName(host, false));
+        }
     });
 });

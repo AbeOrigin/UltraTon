@@ -75,7 +75,7 @@ function reservedIpPolicy(value: unknown): ReservedIpPolicy {
 
     for (const entry of value) {
         if (!isReservedIpEntry(entry)) {
-            throw new TypeError(`UltraTon: Invalid permitReservedIps entry '${String(entry)}': expected an IP, CIDR or hostname.`);
+            throw new TypeError(`UltraTon: Invalid permitReservedIps entry '${printable(String(entry))}': expected an IP, CIDR or hostname.`);
         }
     }
     const policy = Object.freeze([...value] as string[]);
@@ -92,7 +92,7 @@ function assertPlainHeaders(headers: unknown): void {
     if (isPlainObject(headers)) return;
     const ctor: unknown = (Object.getPrototypeOf(headers) as { constructor?: unknown } | null)?.constructor;
     const name = typeof ctor === 'function' && ctor.name ? ctor.name : 'non-plain';
-    throw new TypeError(`UltraTon: Expected 'headers' to be a plain object, received a ${name} instance; pass a plain object, e.g. Object.fromEntries(headers).`);
+    throw new TypeError(`UltraTon: Expected 'headers' to be a plain object, received a ${printable(name)} instance; pass a plain object, e.g. Object.fromEntries(headers).`);
 }
 
 /**
@@ -121,6 +121,21 @@ function sanitizeHeaders(rawHeaders: Record<string, unknown>): Record<string, st
 
 const CRLF = /[\r\n\0]/;
 
+/** Control characters (C0, DEL, C1) and the two Unicode line separators: what could forge a line in a log. */
+const UNPRINTABLE = /[\u0000-\u001F\u007F-\u009F\u2028\u2029]/g;
+
+/**
+ * Caller input as an error message may quote it: each control character, DEL, C1 character and U+2028/U+2029 as
+ * `\xNN` or `\uNNNN`, so that a message written to a log stays one line and cannot forge another. Anything else is
+ * left as it is, so a message for ordinary input reads as it always did.
+ */
+export function printable(text: string): string {
+    return text.replace(UNPRINTABLE, char => {
+        const code = char.charCodeAt(0);
+        return code > 0xff ? `\\u${code.toString(16).toUpperCase()}` : `\\x${code.toString(16).toUpperCase().padStart(2, '0')}`;
+    });
+}
+
 // Prototype pollution prevention, on the lowercased key that is assigned: '__PROTO__' would otherwise become
 // sanitized['__proto__'] and set the prototype of the headers object.
 const PROTOTYPE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -132,10 +147,10 @@ const headerText = (value: unknown): unknown => isScalarHeader(value) ? String(v
 /** @throws {TypeError} For a name with CR, LF or NUL, and for an HTTP/2 pseudo-header (:authority, :path, ...): those belong to the client. */
 function assertHeaderName(key: string, lowerKey: string): void {
     if (CRLF.test(lowerKey)) {
-        throw new TypeError(`UltraTon: Header key '${key}' contains invalid CRLF characters.`);
+        throw new TypeError(`UltraTon: Header key '${printable(key)}' contains invalid CRLF characters.`);
     }
     if (lowerKey.startsWith(':')) {
-        throw new TypeError(`UltraTon: Header key '${key}' is an HTTP/2 pseudo-header and cannot be set.`);
+        throw new TypeError(`UltraTon: Header key '${printable(key)}' is an HTTP/2 pseudo-header and cannot be set.`);
     }
 }
 
@@ -144,7 +159,7 @@ function sanitizeHeaderValue(key: string, value: unknown): string | string[] | u
     const text = headerText(value);
     if (typeof text === 'string') {
         if (CRLF.test(text)) {
-            throw new TypeError(`UltraTon: Header value for '${key}' contains invalid CRLF characters.`);
+            throw new TypeError(`UltraTon: Header value for '${printable(key)}' contains invalid CRLF characters.`);
         }
         return text;
     }
@@ -159,7 +174,7 @@ function sanitizeHeaderList(key: string, items: unknown[]): string[] {
         const item = headerText(raw);
         if (typeof item !== 'string') continue;
         if (CRLF.test(item)) {
-            throw new TypeError(`UltraTon: Header array value for '${key}' contains invalid CRLF characters.`);
+            throw new TypeError(`UltraTon: Header array value for '${printable(key)}' contains invalid CRLF characters.`);
         }
         sanitized.push(item);
     }
@@ -262,7 +277,7 @@ function assertKnownOptions(options: object): void {
     for (const key of Object.keys(options)) {
         if (ACCEPTED_KEYS.has(key)) continue;
         const hint = OPTION_HINTS.get(key) ?? ` Valid options: ${REQUEST_OPTION_KEYS.join(', ')}.`;
-        throw new TypeError(`UltraTon: Unknown option '${key}'.${hint}`);
+        throw new TypeError(`UltraTon: Unknown option '${printable(key)}'.${hint}`);
     }
 }
 
@@ -353,7 +368,7 @@ const isMethod = (value: unknown): value is string => typeof value === 'string' 
 export function methodOption(value: unknown, name = 'method'): string {
     if (value === 'CONNECT') throw new TypeError("UltraTon: CONNECT is not supported: it opens a tunnel, not a request. Tunnels go through the 'proxy' option.");
     if (!isMethod(value)) {
-        const received = typeof value === 'string' ? `'${value}'` : describeValue(value);
+        const received = typeof value === 'string' ? `'${printable(value)}'` : describeValue(value);
         throw new TypeError(`UltraTon: Expected '${name}' to be an HTTP method in uppercase (GET, PROPFIND, PURGE, ...), received ${received}.`);
     }
     return value;
@@ -581,7 +596,7 @@ function assertWebSocketRequestOptions(rest: Record<string, unknown>): void {
     for (const key of Object.keys(rest)) {
         if (!refusedByWebSocket(key, rest[key])) continue;
         discardBody(rest.body);
-        throw new TypeError(`UltraTon: websocket() does not take '${key}': it sends one upgrade request, follows no redirect and has no body. It takes ${[...WEBSOCKET_REQUEST_KEYS, 'protocols', 'maxMessageSize', 'pingIntervalMs'].join(', ')}.`);
+        throw new TypeError(`UltraTon: websocket() does not take '${printable(key)}': it sends one upgrade request, follows no redirect and has no body. It takes ${[...WEBSOCKET_REQUEST_KEYS, 'protocols', 'maxMessageSize', 'pingIntervalMs'].join(', ')}.`);
     }
 }
 
@@ -638,7 +653,7 @@ function listOption<T>(name: string, value: unknown, valid: (entry: unknown) => 
     if (!Array.isArray(value)) throw new TypeError(`UltraTon: Expected '${name}' to be ${expected}, received ${describeValue(value)}.`);
     for (const entry of value) {
         if (!valid(entry)) {
-            const received = typeof entry === 'string' ? `'${entry}'` : describeValue(entry);
+            const received = typeof entry === 'string' ? `'${printable(entry)}'` : describeValue(entry);
             throw new TypeError(`UltraTon: Expected '${name}' to be ${expected}, received ${received}.`);
         }
     }
@@ -664,7 +679,7 @@ export function retryOption(value: unknown): RetryInput | undefined {
 function assertRetryKeys(raw: Record<string, unknown>): void {
     for (const key of Object.keys(raw)) {
         if (!RETRY_OPTION_KEYS.includes(key)) {
-            throw new TypeError(`UltraTon: Unknown retry option '${key}'. Valid retry options: ${RETRY_OPTION_KEYS.join(', ')}.`);
+            throw new TypeError(`UltraTon: Unknown retry option '${printable(key)}'. Valid retry options: ${RETRY_OPTION_KEYS.join(', ')}.`);
         }
     }
 }
@@ -726,13 +741,13 @@ const describeValue = (value: unknown): string => {
 /** `a Map`, `an Object`; `a null-prototype object` when the prototype has no constructor name. */
 function describeObject(value: object): string {
     const name = (Object.getPrototypeOf(value) as { constructor?: { name?: string } } | null)?.constructor?.name || 'null-prototype object';
-    return `${/^[aeiou]/i.test(name) ? 'an' : 'a'} ${name}`;
+    return `${/^[aeiou]/i.test(name) ? 'an' : 'a'} ${printable(name)}`;
 }
 
 function pairValue(label: string, key: string, value: unknown): string {
     if (typeof value === 'string') return value;
     if (typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))) return String(value);
-    throw new TypeError(`UltraTon: Expected ${label} '${key}' to be a string, a finite number or a boolean, received ${describeValue(value)}.`);
+    throw new TypeError(`UltraTon: Expected ${label} '${printable(key)}' to be a string, a finite number or a boolean, received ${describeValue(value)}.`);
 }
 
 /**
@@ -852,7 +867,7 @@ function redirectHeadersOption(value: unknown): RedirectHeaders {
     throw new TypeError(`UltraTon: Expected 'redirectHeaders' to be 'all' or 'safe', received ${describeRedirectHeaders(value)}.`);
 }
 
-const describeRedirectHeaders = (value: unknown): string => value === null ? 'null' : typeof value === 'string' ? `'${value}'` : typeof value;
+const describeRedirectHeaders = (value: unknown): string => value === null ? 'null' : typeof value === 'string' ? `'${printable(value)}'` : typeof value;
 
 /** The `timings` option of a request or a client: `undefined` when unset. @throws {TypeError} If it is not a boolean. */
 export function timingsOption(value: unknown): boolean | undefined {
@@ -925,7 +940,7 @@ function assertTlsKeys(raw: Record<string, unknown>): void {
     for (const key of Object.keys(raw)) {
         if ((TLS_OPTION_KEYS as readonly string[]).includes(key)) continue;
         const hint = key === 'rejectUnauthorized' ? `${NO_VERIFY_OFF} tls: { ca }.` : ` Valid tls options: ${TLS_OPTION_KEYS.join(', ')}.`;
-        throw new TypeError(`UltraTon: Unknown tls option '${key}'.${hint}`);
+        throw new TypeError(`UltraTon: Unknown tls option '${printable(key)}'.${hint}`);
     }
 }
 
@@ -969,7 +984,7 @@ function proxyFields(value: unknown): Record<string, unknown> {
     const raw = ownOptions(value);
     for (const key of Object.keys(raw)) {
         if (!PROXY_OPTION_KEYS.includes(key)) {
-            throw new TypeError(`UltraTon: Unknown proxy option '${key}'. Valid proxy options: ${PROXY_OPTION_KEYS.join(', ')}.`);
+            throw new TypeError(`UltraTon: Unknown proxy option '${printable(key)}'. Valid proxy options: ${PROXY_OPTION_KEYS.join(', ')}.`);
         }
     }
     validateType('proxy.url', raw.url ?? null, 'string');
@@ -1013,7 +1028,7 @@ function assertProxyResolve(url: URL, resolve: unknown): void {
     }
 }
 
-const describeResolve = (resolve: unknown): string => typeof resolve === 'string' ? `'${resolve}'` : describeValue(resolve);
+const describeResolve = (resolve: unknown): string => typeof resolve === 'string' ? `'${printable(resolve)}'` : describeValue(resolve);
 
 const proxyResolve = (url: URL, resolve: unknown): ProxyConfig['resolve'] =>
     (url.protocol === 'socks5h:' ? 'proxy' : resolve ?? 'local') as ProxyConfig['resolve'];
@@ -1072,7 +1087,7 @@ function assertSecureAgentKeys(raw: Record<string, unknown>): void {
     for (const key of Object.keys(raw)) {
         if (SECURE_AGENT_OPTION_KEYS.includes(key)) continue;
         const hint = SECURE_AGENT_HINTS.get(key) ?? ` Valid options: ${SECURE_AGENT_OPTION_KEYS.join(', ')}.`;
-        throw new TypeError(`UltraTon: Unknown option '${key}'.${hint}`);
+        throw new TypeError(`UltraTon: Unknown option '${printable(key)}'.${hint}`);
     }
 }
 
@@ -1140,7 +1155,7 @@ function assertClientKeys(raw: Record<string, unknown>): void {
     for (const key of Object.keys(raw)) {
         if (CLIENT_KEYS.has(key)) continue;
         const hint = CLIENT_OPTION_HINTS.get(key) ?? ` Valid options: ${CLIENT_OPTION_KEYS.join(', ')}.`;
-        throw new TypeError(`UltraTon: Unknown option '${key}'.${hint}`);
+        throw new TypeError(`UltraTon: Unknown option '${printable(key)}'.${hint}`);
     }
 }
 

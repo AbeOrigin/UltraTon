@@ -8,7 +8,7 @@ import { Http1Engine } from './engines/http1.ts';
 import { Http2Engine } from './engines/http2.ts';
 import { Http2SessionManager } from './engines/http2-session-manager.ts';
 import { buildSafeRequestOptions, mergeClientDefaults, mergeClientOptions, resolveClientOptions, resolveRequestBody, retryOption, splitEventsOptions, splitPaginateOptions, splitStreamOptions, splitWebSocketOptions, timingsOption, withBodyContentType, withJsonContentType, withMethod, withQuery } from './helpers/request-options.ts';
-import { judgeAddresses, type ReservedIpPolicy } from './security/dns-pinner.ts';
+import { assertProxyResolvedName, judgeAddresses, type ReservedIpPolicy } from './security/dns-pinner.ts';
 import { parseSafeUrl } from './helpers/url-parser.ts';
 import type { ClientDefaults, ResolvedClientOptions } from './helpers/request-options.ts';
 import { kSessionManager, kSharedEngine, kTransport, kWebSocketCloseTimeout } from './internal.ts';
@@ -23,6 +23,7 @@ import { isEventStreamType, withEvents } from './helpers/event-stream.ts';
 // For its effect: subscribes the NODE_DEBUG=ultraton lines when that section is on.
 import './helpers/debug-log.ts';
 import { nextLink } from './helpers/link-header.ts';
+import { markFunctionHeaders } from './helpers/redirect-headers.ts';
 import type { ResolvedRequestOptions, UltraTonClientOptions, UltraTonEventsOptions, UltraTonPaginateOptions, UltraTonRequestOptions, UltraTonStreamOptions, UltraTonWebSocketOptions } from './types/request-options.types.ts';
 import type { UltraTonEventStream, UltraTonExplanation, UltraTonResponse, UltraTonStreamResponse, UltraTonWebSocket } from './types/request-response.ts';
 
@@ -74,8 +75,15 @@ const MALFORMED_ENCODING = 'UltraTon: Request path has malformed percent-encodin
 
 /** How many times the part below the base is percent-decoded before a still-changing path is refused. */
 const MAX_DECODE_PASSES = 5;
-/** Path separators for the servers this check anticipates: '/', '\', DIVISION SLASH and REVERSE SOLIDUS OPERATOR. */
-const SEPARATORS = /[/\\\u2215\u29F5]/;
+/**
+ * Path separators for the servers this check anticipates: '/', '\', DIVISION SLASH and REVERSE SOLIDUS OPERATOR, and
+ * what Windows' best-fit conversion to an ANSI code page turns into '/' or '\': FRACTION SLASH, SET MINUS, YEN SIGN
+ * (cp932), WON SIGN (cp949) and ACUTE ACCENT (cp1253). Best-fit tables are many and a server may use any, so it fails
+ * closed past those: any other non-ASCII character that is not a letter or a digit (a symbol, a mark, a space, a
+ * format character) counts as a separator too. That only matters next to dots: 'price\u00A5100' and 'na\u00EFve r\u00E9sum\u00E9.pdf' are
+ * ordinary names, while '..\u00A5secret' or '..\u20AC' would be a step out on some code page.
+ */
+const SEPARATORS = /[/\\\u2215\u29F5\u2044\u2216\u00A5\u20A9\u00B4]|[^\u0000-\u007F\p{L}\p{N}]/u;
 /** A segment made only of dots plus spaces and control characters, which lenient servers trim (Windows/IIS). */
 const DOTS_AND_JUNK = /^[.\u0000-\u0020\u007F-\u009F]*$/;
 // Fatal: a run of bytes that is not UTF-8 throws instead of becoming U+FFFD.
@@ -85,9 +93,11 @@ const utf8 = new TextDecoder('utf-8', { fatal: true });
  * Decodes every `%XX` run and leaves anything else as is (a bare '%' not followed by two hex digits stays literal, so
  * '100%' is fine), the way lenient servers decode a second time. A run that is not UTF-8, such as the double-encoded
  * overlong dots of '%25c0%25ae', is something a lenient server may read as anything, so it throws ESCAPES_BASE.
+ * IIS's `%uXXXX` (one UTF-16 code unit) is decoded as well, so '%25u002e%25u002e' is the '..' IIS sees.
  */
 function lenientDecode(text: string): string {
-    return text.replace(/(?:%[0-9A-Fa-f]{2})+/g, run => {
+    const units = text.replace(/%u([0-9A-Fa-f]{4})/g, (_, hex: string) => String.fromCharCode(parseInt(hex, 16)));
+    return units.replace(/(?:%[0-9A-Fa-f]{2})+/g, run => {
         try {
             return utf8.decode(Buffer.from(run.replace(/%/g, ''), 'hex'));
         } catch {
@@ -98,8 +108,8 @@ function lenientDecode(text: string): string {
 
 /**
  * Judges the part of a resolved path below the base the way the most lenient servers read it, and throws if any of
- * them could see a step out of the base. That means: percent-decoded until it stops changing (at most
- * MAX_DECODE_PASSES, else refused), NFKC-normalized (fullwidth dots and slashes, the two-dot leader), split on every
+ * them could see a step out of the base. That means: percent-decoded (`%uXXXX` included) until it stops changing (at
+ * most MAX_DECODE_PASSES, else refused), NFKC-normalized (fullwidth dots and slashes, the two-dot leader), split on every
  * separator in SEPARATORS, each segment cut at ';' (Tomcat/Spring params) and at a decoded '?' or '#'. A segment that
  * is then '.' or '..', or only dots plus trailing spaces/controls ('.. ', '..%00'), escapes. So does a run of 3 or
  * more dots followed by a separator ('.../'); the same run as the last segment is an ordinary file name.
@@ -445,6 +455,8 @@ export class UltraTonClient {
         const scope: PageScope = { origin: new URL(base ? resolveAgainstBase(url, base) : url).origin, base };
         const later = { ...(split.rest as object), query: undefined };
         for (let count = 1; ; count++) {
+            // A redirect may have served this page from elsewhere: then it is never handed on.
+            assertInScope(scope, new URL(page.url));
             yield page;
             if (!page.ok) return;
             const ref = nextRef(page, next);
@@ -458,7 +470,7 @@ export class UltraTonClient {
      * (`baseUrl` applied, normalized), the addresses its host resolves to and how the policy judges each one, and the
      * verdict with the `code` and message the request would reject with. The same functions decide here and in a
      * request, so the two cannot disagree. It covers the first hop only (not redirects), and with `resolve: 'proxy'`
-     * nothing is resolved here. For the operator configuring `permitReservedIps` or `baseUrl`: the result names resolved
+     * an `https:` name is not resolved here (a loopback name is still judged; plain http never uses the proxy). For the operator configuring `permitReservedIps` or `baseUrl`: the result names resolved
      * addresses, so never return it to whoever supplied the URL.
      * @param url - As for `get()`: an absolute URL, or a path when `baseUrl` is set.
      * @param options - `permitReservedIps` for this call; the client's default otherwise.
@@ -473,14 +485,22 @@ export class UltraTonClient {
         const { target, policy } = checked;
         // Node never resolves an IP literal, and a hostname in brackets is an IPv6 literal.
         const bareHost = target.hostname.replace(/^\[|\]$/g, '');
-        if (this.#proxyResolvesNames && isIP(bareHost) === 0) {
-            return { href: target.href, verdict: 'allowed', reason: 'The proxy resolves the name; UltraTon judges no address here.', addresses: [] };
-        }
         try {
-            return await this.#explainAddresses(target, bareHost, policy);
+            return this.#proxiedExplanation(target, bareHost, policy) ?? await this.#explainAddresses(target, bareHost, policy);
         } catch (err) {
             return blockedExplanation(err, target.href);
         }
+    }
+
+    /**
+     * A name the proxy resolves (`resolve: 'proxy'`, `socks5h:`), which only `https:` goes through (plain http never does,
+     * and is judged here like without a proxy): nothing to resolve, but a loopback name is judged as a request would
+     * judge it (see assertProxyResolvedName). `undefined` when the request would resolve the host here.
+     */
+    #proxiedExplanation(target: URL, bareHost: string, policy: ReservedIpPolicy): UltraTonExplanation | undefined {
+        if (!this.#proxyResolvesNames || target.protocol !== 'https:' || isIP(bareHost) !== 0) return undefined;
+        assertProxyResolvedName(bareHost, policy);
+        return { href: target.href, verdict: 'allowed', reason: 'The proxy resolves the name; UltraTon judges no address here.', addresses: [] };
     }
 
     #explainTarget(url: string, options?: { readonly permitReservedIps?: ReservedIpPolicy }): { target: URL; policy: ReservedIpPolicy } {
@@ -541,7 +561,9 @@ export class UltraTonClient {
         // A stream can only be read once: a request with one is sent once, whatever the retry option says.
         const retry = body.options.body instanceof StreamedBody ? undefined : retryPolicy;
         const merged = mergeClientDefaults(body.options, defaults);
-        const resolvedOptions = requested.json === undefined ? withBodyContentType(merged, body.contentType) : withJsonContentType(merged);
+        const typed = requested.json === undefined ? withBodyContentType(merged, body.contentType) : withJsonContentType(merged);
+        // What a headers function returned is for the first URL's origin: a redirect to another origin drops it.
+        const resolvedOptions = markFunctionHeaders(typed, this.#defaults.headersFn !== undefined, defaults.headers, body.options.headers);
         const { own, observer, timings, policy } = observation(method, target, measure, retry);
         const call = this.#makeCall<T>(target, stream, timings, policy);
         const holdBody = streamHold<T>(stream, method);
@@ -573,8 +595,9 @@ export class UltraTonClient {
     }
 
     /**
-     * A `headers` function is called here, once per call: a retry or a redirect hop reuses its result. It is told the
-     * URL as the engine will parse it, which also rejects one with credentials before the function could see it.
+     * A `headers` function is called here, once per call: a retry or a same-origin redirect hop reuses its result, and
+     * a hop to another origin drops it (see markFunctionHeaders). It is told the URL as the engine will parse it, which
+     * also rejects one with credentials before the function could see it.
      */
     #defaultsFor(method: string, target: string): ClientDefaults {
         const headersFn = this.#defaults.headersFn;
@@ -714,7 +737,7 @@ function observation(method: string, target: string, measure: boolean | undefine
 }
 
 /**
- * With maxConcurrency, a stream with a body holds its slot until the body ends, fails or is cancelled: a new response
+ * With maxConcurrency, a stream with a body holds its slot until the body has arrived, fails or is cancelled: a new response
  * around a new body, so that assertOk() cancels that one (and gives the slot back with it).
  */
 function streamHold<T>(stream: unknown, method: string) {
@@ -818,9 +841,8 @@ function nextTarget(ref: string | URL, from: URL, base: URL | undefined, callerN
 
 /** The URL or path to request after `page`, checked as the walk requires. */
 function nextRequest(scope: PageScope, page: { readonly url: string }, ref: string | URL, atLimit: boolean, split: { readonly next?: unknown; readonly maxPages: number }): string {
-    // A redirect may have served this page from elsewhere: then it does not get to choose a request on this origin.
+    // Already in scope (checked before the page was yielded): a page served from elsewhere never chooses a request here.
     const from = new URL(page.url);
-    assertInScope(scope, from);
     // ponytail: a link back to the same page loops until maxPages; detect it if a real API does that.
     if (atLimit) {
         throw new SecureHttpError(`UltraTon: More pages than maxPages (${split.maxPages}).`, { code: 'ERR_ULTRATON_MAX_PAGES' });

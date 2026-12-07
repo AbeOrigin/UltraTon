@@ -51,7 +51,7 @@ These are out of scope, because they are documented behaviour (see the README se
 - environment proxies being ignored;
 - Brotli's working memory (up to 16 MiB per layer) beyond `maxBodySize`; the decoded output is still capped;
 - redirects not being bound to `baseUrl`;
-- name resolution by the proxy with `resolve: 'proxy'` or `socks5h:` (SSRF protection for hostnames is then the proxy's), and SOCKS5 credentials travelling in cleartext;
+- name resolution by the proxy with `resolve: 'proxy'` or `socks5h:` (SSRF protection for hostnames is then the proxy's, except loopback names such as `localhost`, which are still refused), and SOCKS5 credentials travelling in cleartext;
 - library modes that skip any agent (axios with a proxy for `https:` or `httpVersion: 2`, got with `createConnection` or `h2session`), and the limits the secure agents leave to the library (body size, timeouts, headers);
 - DNS lookups that keep running after a timeout;
 - the contents of `error.cause`.

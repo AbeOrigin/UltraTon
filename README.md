@@ -67,7 +67,7 @@ Not sure why something was blocked? `await client.explain(url)` tells you before
 | Plain `http:` | Only to loopback hosts, and only if they resolve to loopback addresses. | `allowPlainHttp: true` on the client, for an internal service without TLS (the address policy still applies) |
 | Redirects | **Not followed**. The 3xx comes back as a response. | `maxRedirects` (0–20) |
 | https → http redirect | **Rejected**. | — |
-| Headers on a cross-origin redirect | `authorization`, `cookie`, `proxy-authorization`, `auth` and `host` are dropped; every other header follows, as with `fetch`. | `redirectHeaders: 'safe'` lets only `accept*`, `user-agent` and the body framing follow |
+| Headers on a cross-origin redirect | `authorization`, `cookie`, `proxy-authorization`, `auth`, `host` and what a client `headers` function returned are dropped; every other header follows, as with `fetch`. | `redirectHeaders: 'safe'` lets only `accept*`, `user-agent` and the body framing follow |
 | Response body size | **2 MB**, then the response is aborted. | `maxBodySize` |
 | Response header size | **16 KiB** per response, every redirect hop included, on HTTP/1.1 and HTTP/2; past it the request fails. | — |
 | Compressed responses (gzip, deflate, br) | **Decoded**, with `maxBodySize` applied to the decoded bytes too, so a decompression bomb stops at the limit. At most 2 content-encodings. br only on a Node release with the Brotli fix (see [Security](#security)). | `decompress: false` |
@@ -93,7 +93,7 @@ const why = await client.explain('https://cache.internal/');
 //   addresses: [{ address: '192.168.1.20', family: 4, allowed: false }] }
 ```
 
-It covers the first hop (not redirects), and with `resolve: 'proxy'` nothing is resolved locally. The result names resolved addresses: it is for the operator configuring the policy, never for whoever supplied the URL.
+It covers the first hop (not redirects), and with `resolve: 'proxy'` an `https:` name is not resolved locally (plain http never goes through the proxy and is judged as without one). The result names resolved addresses: it is for the operator configuring the policy, never for whoever supplied the URL.
 
 ## Choosing a client
 
@@ -139,7 +139,7 @@ How they compare, with each library's defaults (UltraTon 2.x, Node 24's `fetch`,
 | `tls` | `{ ca?, cert?, key? }` | PEM strings or Buffers: a private CA (or a dev server's self-signed certificate, see [Recipes](#recipes)), or a client certificate for mTLS. `ca` replaces the system roots. |
 | `userAgent` | `string` | Default `ultraton/<version>`. |
 | `proxy` | `string` or `{ url, auth, ca, resolve, negotiate }` | Outbound HTTP CONNECT or SOCKS5 proxy for `https:` targets, tunnelled to the validated IP (see [Proxy](#proxy)). |
-| `headers` | plain object, or `(ctx) => headers` | Sent with every request; a request header with the same name (any case) wins. A function is called once per call (not per retry or redirect hop) with `{ method, url }`, for values that change per request: `headers: () => ({ traceparent: currentTraceparent() })`. What it returns is validated as static headers are, and it can only set headers. |
+| `headers` | plain object, or `(ctx) => headers` | Sent with every request; a request header with the same name (any case) wins. A function is called once per call (not per retry or redirect hop) with `{ method, url }`, for values that change per request: `headers: () => ({ traceparent: currentTraceparent() })`. What it returns is validated as static headers are, and it can only set headers. Since it saw only the first URL, what it returns stays on that origin: a redirect to another origin drops it as `redirectHeaders: 'safe'` would (`accept*`, `user-agent` and the body framing still follow), even on a later hop back; a header the request sets itself follows the usual rules. With `extend()`, static headers composed with a function become part of that function. |
 | `maxConcurrency` | integer from 1 | At most this many calls in flight at once per origin; the rest wait in order, and the wait counts against `timeoutMs`. Unset: no limit. See [Limits and things to know](#limits-and-things-to-know). |
 | `timeoutMs`, `socketTimeoutMs`, `maxBodySize`, `maxRequestBodySize`, `maxRedirects`, `redirectHopHeaders`, `permitReservedIps`, `retry`, `timings` | | Defaults for every request. A request that sets the same option wins; `retry` is merged key by key. |
 
@@ -160,7 +160,7 @@ How they compare, with each library's defaults (UltraTon 2.x, Node 24's `fetch`,
 | `maxRequestBodySize` | integer bytes | None. A larger buffered body throws before connecting; a stream is aborted as it goes past it. |
 | `decompress` | `boolean` | `true`: sends `accept-encoding` (unless you set one) and decodes the body. `false` leaves `data` as received. |
 | `maxRedirects` | integer 0–20 | `0` |
-| `redirectHeaders` | `'all' \| 'safe'` | `'all'`: on a redirect to another origin, every header but the credential ones follows. `'safe'`: only `accept`, `accept-encoding`, `accept-language`, `user-agent`, `content-type` and `content-length` do, so an `x-api-key` stays behind. A same-origin redirect keeps every header. |
+| `redirectHeaders` | `'all' \| 'safe'` | `'all'`: on a redirect to another origin, every header but the credential ones (and those a client `headers` function returned) follows. `'safe'`: only `accept`, `accept-encoding`, `accept-language`, `user-agent`, `content-type` and `content-length` do, so an `x-api-key` stays behind. A same-origin redirect keeps every header. |
 | `redirectHopHeaders` | `boolean` | `false`. `true` keeps each followed redirect's response headers on its entry of `redirects`: to audit a chain, or to read a hop's `set-cookie` when you keep cookies yourself (UltraTon keeps none). Bounded as a final response's headers are. |
 | `discardBody` | `boolean` | `false`. `true` reads the body to the end and keeps none of it: `data` is empty and `bodySize` says how many bytes came, decoded. For health checks and probes that need only the status and the size. `maxBodySize`, the timeouts and the check of a body cut short still apply. Not a client default; `stream()` and `paginate()` refuse it. |
 | `permitReservedIps` | `boolean \| string[]` | `false` |
@@ -440,6 +440,7 @@ Differences from the platform's `fetch`:
 - **Request bodies:** a `ReadableStream` or async iterable body is streamed, and so is the body of a `Request` input, with the rules of [Upload a stream](#recipes). With a streamed body, a 307 or 308 comes back as the `Response` (the platform's `fetch` would reject).
 - **`baseUrl`** applies to string paths. A `Request` or `URL` input is absolute, so on a client with `baseUrl` it is rejected as not relative: use a client without `baseUrl` for libraries.
 - **Options:** browser-only options (`mode`, `credentials`, `cache`, …) are ignored. Options that would change the connection (`dispatcher`, `agent`) throw: configure the client instead.
+- **Unread bodies:** as with the platform's `fetch`, a `Response` dropped unread gives its connection back only once it is garbage collected. Read the body or `cancel()` it to free the connection (and its `maxConcurrency` slot) right away.
 
 **Stream a large download.** `stream()` resolves on the headers and hands you the body as a `ReadableStream`. Its limits still apply as it is read, and `maxBodySize` may go up to `Number.MAX_SAFE_INTEGER` here:
 
@@ -468,7 +469,7 @@ const pages = api.paginate<{ items: Item[]; cursor?: string }>('items', {
 });
 ```
 
-- **Scope:** the next page must be on the first page's origin and, with `baseUrl`, inside it (its path checks apply). A server cannot steer the walk to another host: that rejects with `ERR_ULTRATON_PAGE_OUT_OF_SCOPE`, and so does a `next()` result. So does a page that a followed redirect served from outside that scope (it is yielded, then the walk rejects before its link is read): otherwise another server would choose the next request on your origin, with your credentials.
+- **Scope:** the next page must be on the first page's origin and, with `baseUrl`, inside it (its path checks apply). A server cannot steer the walk to another host: that rejects with `ERR_ULTRATON_PAGE_OUT_OF_SCOPE`, and so does a `next()` result. So does a page that a followed redirect served from outside that scope (the walk rejects before yielding it, the first page included): otherwise another server would choose the next request on your origin, with your credentials.
 - **Bounded:** `maxPages` (default 100). A next page left after it rejects with `ERR_ULTRATON_MAX_PAGES`, after the pages already yielded: a collection is never cut short in silence.
 - **Errors:** a non-2xx page is yielded and ends the walk. A relative `Link` resolves against the page's final `url`, as RFC 8288 says. A path from `next()` reads like a `get()` path: under `baseUrl`, `'/items?cursor=x'` and `'items?cursor=x'` are both from the base. An absolute URL from `next()` (a `next_url` field in the body, say) works too, as long as it stays in scope.
 - **Options:** `query` applies to the first page only, since a next link carries its own; every other option (headers, `signal`, `retry`, …) to every page. There is no body: every page is a GET.
@@ -680,7 +681,7 @@ const client = new UltraTonClient({
 new UltraTonClient({ proxy: { url: 'http://smokescreen:4750', resolve: 'proxy' } });
 ```
 
-> **Warning:** With `resolve: 'proxy'` the proxy resolves the name, so **SSRF protection for hostnames depends on the proxy**. UltraTon still rejects reserved IP literals, bad schemes and credentials in URLs, but it cannot pin DNS. Use it only with a proxy that enforces its own egress policy.
+> **Warning:** With `resolve: 'proxy'` the proxy resolves the name, so **SSRF protection for hostnames depends on the proxy**. UltraTon still rejects reserved IP literals, loopback names (`localhost`, `*.localhost`, trailing dot or not) unless `permitReservedIps` allows loopback or names the host, bad schemes and credentials in URLs, but it cannot pin DNS. Use it only with a proxy that enforces its own egress policy.
 
 **SOCKS5.** A `socks5:` URL (default port 1080) tunnels the same way: UltraTon resolves and validates the name and sends the IP as the SOCKS5 address (IPv4 or IPv6), never the name. `auth` is SOCKS5 username/password (RFC 1929, each part 1 to 255 bytes). `socks5h:` is the SOCKS5 spelling of `resolve: 'proxy'`: the name is sent and the proxy resolves it, with the same warning as above. `proxy.ca` does not apply, since SOCKS5 has no TLS of its own; TLS to the target runs through the tunnel as with CONNECT.
 
@@ -778,7 +779,7 @@ The agents protect the **connection**. The rest stays with the library you plug 
 
 With `baseUrl` set, request URLs must be relative. `'users/7'` and `'/users/7'` both resolve under the base path. An absolute or protocol-relative URL throws.
 
-A path that would land outside the base throws as well. That includes encoded and look-alike forms that lenient servers decode: `../admin`, `%2e%2e/admin`, `..%2fadmin`, `..;/admin`, `..\admin` and fullwidth dots. Normal paths work, including encoded slashes inside a segment (`group%2Fproject`), `;v=1` parameters and `.well-known/`.
+A path that would land outside the base throws as well. That includes encoded and look-alike forms that lenient servers decode: `../admin`, `%2e%2e/admin`, `..%2fadmin`, `..;/admin`, `..\admin`, fullwidth dots, IIS's `%u002e`, and characters a Windows server's code-page conversion turns into a slash (`..⁄admin`, `..¥admin`; any non-ASCII symbol right next to `..` counts). Normal paths work, non-ASCII names (`naïve résumé.pdf`, `price¥100`) included, including encoded slashes inside a segment (`group%2Fproject`), `;v=1` parameters and `.well-known/`.
 
 ## Limits and things to know
 
@@ -789,7 +790,7 @@ A path that would land outside the base throws as well. That includes encoded an
 - **DNS lookups cannot be cancelled.** `timeoutMs` and `signal` reject the request on time, but Node's `getaddrinfo` keeps running in the libuv threadpool until the resolver answers.
 - **A closed client rejects new requests at once; its pools live on while a variant from `extend()` uses them.** Requests in flight on such a pool are allowed to finish; the pools close with the last client sharing them.
 - **`close()` does not wait for the sockets to finish closing.** It destroys them and returns, and requests still in flight reject with `UltraTon: Client is closed.`
-- **`maxConcurrency` counts calls per origin, per client.** The origin is that of the URL called, before any redirect; retries and redirect hops run on the slot of their call. The wait in the queue counts against `timeoutMs`: a call still queued when it runs out rejects with `ERR_ULTRATON_TIMEOUT` without connecting, and with `timeoutMs: 0` it waits as long as it takes. An abort takes a call out of the queue and `close()` rejects every queued call. A `stream()` (and so `fetch()`) holds its slot until its body ends, fails or is cancelled: read it or cancel it, or the calls behind it keep waiting. A `websocket()` holds its slot until the connection closes. A variant from `extend()` has a counter of its own.
+- **`maxConcurrency` counts calls per origin, per client.** The origin is that of the URL called, before any redirect; retries and redirect hops run on the slot of their call. The wait in the queue counts against `timeoutMs`: a call still queued when it runs out rejects with `ERR_ULTRATON_TIMEOUT` without connecting, and with `timeoutMs: 0` it waits as long as it takes. An abort takes a call out of the queue and `close()` rejects every queued call. A `stream()` (and so `fetch()`) holds its slot until its body has arrived whole, fails or is cancelled, read or not: a body still arriving must be read or cancelled, or the calls behind it keep waiting (a `fetch()` `Response` garbage collected unread gives it back too). A `websocket()` holds its slot until the connection closes. A variant from `extend()` has a counter of its own.
 - **`json()` strips `constructor` and `prototype` keys.** A legitimate field with one of those names disappears. Use `JSON.parse(res.text())` if you need it and trust the source.
 - **Decoded bodies keep the wire headers.** With `decompress` on, `data` is decoded but `headers` stay as received: `content-length` is the compressed length and `content-encoding` is still there, as with `fetch`. An encoding UltraTon does not decode (zstd, for now) leaves the body raw. Raw (headerless) deflate from very old servers fails as `Z_DATA_ERROR`. Brotli can use up to 16 MiB of working memory per response whatever `maxBodySize` is. On a Node release without the fix for CVE-2026-111497 (before 22.23.4, 24.22.1 or 26.12.1), br is neither requested nor decoded: a server that sends it anyway gets its body back raw, even when you asked for br in your own `accept-encoding`.
 - **The request methods buffer; `stream()` does not.** `get`, `post` and the others read the body into memory up to `maxBodySize` (at most 2 GiB). Use `stream()` for large downloads. A `File` or `Blob` body is read whole into memory first: pass a stream (`createReadStream`) to upload a large file. Over HTTP/2, a `stream()` body you have not read yet can hold up to 1 MiB (the stream's flow-control window) until you read or cancel it.

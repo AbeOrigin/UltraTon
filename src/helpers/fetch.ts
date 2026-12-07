@@ -1,6 +1,7 @@
 import { HTTP_CODES_REDIRECTS } from '../constants.ts';
 import { UltraTonRedirectError } from '../errors.ts';
 import { secureReviver } from './response.ts';
+import { trackedBody } from './body-reader.ts';
 import type { UltraTonStreamMethod, UltraTonStreamOptions } from '../types/request-options.types.ts';
 import type { UltraTonStreamResponse } from '../types/request-response.ts';
 
@@ -16,12 +17,53 @@ const IGNORED = new Set(['mode', 'credentials', 'cache', 'referrer', 'referrerPo
 const NULL_BODY_STATUS = new Set([204, 205, 304]);
 
 /**
+ * Abandons the body of a Response once its stream is garbage collected unread: the Response and every stream taken
+ * from it (`res.body`, a read in progress, the tee of clone()) are gone. That frees its connection (HTTP/1) or stream
+ * (HTTP/2) and its maxConcurrency slot, which a dropped Response would otherwise hold until the server closes; the
+ * platform's fetch does the same. The held value never refers to the stream it watches (see trackedBody).
+ */
+const dropped = new FinalizationRegistry<() => void>(abandon => abandon());
+
+/**
+ * `body` as the stream to give the Response, watched by `dropped`. The engine refers to its own body stream while
+ * the connection is open, so that one never becomes garbage: the Response then gets a stream of its own around it.
+ */
+function collectable(body: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> {
+    const tracked = trackedBody(body);
+    if (!tracked) return body;
+    const own = tracked.engineHeld ? pullThrough(body) : body;
+    dropped.register(own, tracked.abandon);
+    return own;
+}
+
+/** A stream of its own reading `body` one chunk per pull, as the engines' bodies are read. */
+function pullThrough(body: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> {
+    const reader = body.getReader();
+    return new ReadableStream<Uint8Array>({
+        async pull(controller) {
+            const next = await reader.read();
+            if (next.done) controller.close();
+            else controller.enqueue(next.value);
+        },
+        cancel: reason => reader.cancel(reason),
+    }, { highWaterMark: 0 });
+}
+
+/**
  * A Response whose json() strips `__proto__`, `constructor` and `prototype` keys at every depth, like UltraTon's own,
- * with the `url` and `redirected` only the platform's fetch can otherwise set. clone() keeps all three.
+ * with the `url` and `redirected` only the platform's fetch can otherwise set. clone() keeps all three. Its body is
+ * abandoned if it is garbage collected unread (see dropped).
  */
 class UltraTonFetchResponse extends Response {
     constructor(body: ReadableStream<Uint8Array> | null, init: ResponseInit, url: string, redirected: boolean) {
-        super(body, init);
+        const own = body && collectable(body);
+        try {
+            super(own, init);
+        } catch (err: unknown) {
+            // A status or header a Response cannot represent: `body` may be locked by now, so it is given up here.
+            own?.cancel().catch(() => {});
+            throw err;
+        }
         // Read-only getters on Response: shadowed on the instance.
         Object.defineProperty(this, 'url', { value: url, enumerable: true });
         Object.defineProperty(this, 'redirected', { value: redirected, enumerable: true });
