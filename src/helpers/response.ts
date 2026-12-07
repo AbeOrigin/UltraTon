@@ -15,13 +15,16 @@ export const secureReviver = (key: string, value: any) => {
   return value;
 };
 
+const carriesNoBody = (method: string | undefined, statusCode: number): boolean =>
+  method === "HEAD" || statusCode < 200 || statusCode === 204 || statusCode === 304;
+
 /**
  * The exact body length a response promises with `content-length`, or `undefined` when none applies: HEAD, 1xx, 204
  * and 304 responses carry no body whatever the header says, and an absent or malformed header promises nothing.
  * Both engines compare it with the bytes received, so a response cut short never resolves as a success.
  */
 export function declaredBodyLength(method: string | undefined, statusCode: number, headers: IncomingHttpHeaders): number | undefined {
-  if (method === "HEAD" || statusCode < 200 || statusCode === 204 || statusCode === 304) return undefined;
+  if (carriesNoBody(method, statusCode)) return undefined;
   const raw = headers["content-length"];
   if (typeof raw !== "string" || !/^\d+$/.test(raw)) return undefined;
   const length = Number(raw);
@@ -43,8 +46,11 @@ export function responseHeaders(rawHeaders: IncomingHttpHeaders): IncomingHttpHe
   const headers: IncomingHttpHeaders = {};
   for (const key of Object.keys(rawHeaders)) {
     if (key.startsWith(":")) continue;
-    if (key === "__proto__") Object.defineProperty(headers, key, { value: rawHeaders[key], enumerable: true, writable: true, configurable: true });
-    else headers[key] = rawHeaders[key];
+    if (key === "__proto__") {
+      Object.defineProperty(headers, key, { value: rawHeaders[key], enumerable: true, writable: true, configurable: true });
+      continue;
+    }
+    headers[key] = rawHeaders[key];
   }
   return headers;
 }

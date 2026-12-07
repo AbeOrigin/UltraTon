@@ -1,7 +1,9 @@
 // Did a refactor slow a function down? `node scripts/perf-compare.mjs <base-ref>` (npm run perf:compare -- origin/main) times the
 // cases of scripts/perf/cases.mjs on the base's src/ and on this tree, interleaved (A B, B A, ...) so drift hits both, and compares
 // the medians of ns per call. A case runs when its file changed since the branch left <base-ref>. It fails (exit 1) when a case
-// is slower than the threshold (default 10 %, `--threshold N`) and by more than twice the noise of its own rounds.
+// is slower than the threshold (default 10 %, `--threshold N`), by more than twice the noise of its own rounds, and by at least
+// `--min-ns N` (default 2) per call: a call that costs 9 ns and now 10 ns is one more function call, not a slowdown anyone can
+// see next to microseconds of I/O. A change over the threshold but under that floor is printed, not failed.
 // `--all` runs every case; `--rounds N` (default 15); `--check` runs each case once on this tree and prints it.
 // Local on purpose: a shared CI runner is too noisy for a 10 % threshold. A function with no case is not measured: add one.
 import { spawnSync } from 'node:child_process';
@@ -70,6 +72,7 @@ async function main() {
   }
   const threshold = flag('--threshold', 10) / 100;
   const rounds = flag('--rounds', 15);
+  const minNs = flag('--min-ns', 2);
   const touched = new Set(touchedFiles(base));
   const chosen = CASES.filter((c) => process.argv.includes('--all') || touched.has(c.file));
   const skipped = [...touched].filter((file) => file.startsWith('src/') && !CASES.some((c) => c.file === file));
@@ -83,9 +86,10 @@ async function main() {
       try { a = await timer(c.run(await load(dir, c.file))); } catch { console.log(`${c.name}: not on the base (new), skipped`); continue; }
       b = await timer(c.run(await load(root, c.file)));
       const r = await measure(a, b, rounds);
-      const bad = r.delta > threshold && r.delta > 2 * r.noise;
+      const slower = r.delta > threshold && r.delta > 2 * r.noise;
+      const bad = slower && r.now - r.base >= minNs;
       if (bad) regressed++;
-      console.log(`${bad ? 'SLOWER' : 'ok    '} ${c.name}: ${fmt(r.base)} -> ${fmt(r.now)} (${r.delta >= 0 ? '+' : ''}${(r.delta * 100).toFixed(1)} %, noise ${(r.noise * 100).toFixed(1)} %)`);
+      console.log(`${bad ? 'SLOWER' : 'ok    '} ${c.name}: ${fmt(r.base)} -> ${fmt(r.now)} (${r.delta >= 0 ? '+' : ''}${(r.delta * 100).toFixed(1)} %, noise ${(r.noise * 100).toFixed(1)} %)${slower && !bad ? ` under the ${minNs} ns floor` : ''}`);
     }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

@@ -18,27 +18,36 @@ type Message = UltraTonRequestResponseMessage | UltraTonRequestRetryMessage | Ul
  */
 function formatTimings(timings: UltraTonTimings | undefined): string {
     if (!timings) return '';
-    const phases = timings.queuedMs === undefined ? [] : [`queued ${Math.round(timings.queuedMs)} ms`];
+    const phases: string[] = [];
+    if (timings.queuedMs !== undefined) phases.push(`queued ${Math.round(timings.queuedMs)} ms`);
     if (timings.reusedConnection) phases.push('reused');
     const named: Array<[string, number | undefined]> = [['dns', timings.dnsMs], ['connect', timings.connectMs], ['tls', timings.tlsMs], ['ttfb', timings.firstByteMs]];
-    for (const [name, ms] of named) if (ms !== undefined) phases.push(`${name} ${Math.round(ms)} ms`);
+    phases.push(...named.flatMap(([name, ms]) => (ms === undefined ? [] : [`${name} ${Math.round(ms)} ms`])));
     return phases.length > 0 ? ` [${phases.join(', ')}]` : '';
 }
+
+const formatResponse = (target: string, message: Message): string => {
+    const { statusCode, durationMs, timings } = message as UltraTonRequestResponseMessage;
+    return `${target} -> ${statusCode} (${Math.round(durationMs)} ms)${formatTimings(timings)}`;
+};
+
+const formatRetry = (target: string, message: Message): string => {
+    const { attempt, delayMs, statusCode, error } = message as UltraTonRequestRetryMessage;
+    return `${target} retry ${attempt} in ${delayMs} ms (${statusCode ?? error?.code ?? error?.name})`;
+};
+
+const formatError = (target: string, message: Message): string => {
+    const { error, durationMs, timings } = message as UltraTonRequestErrorMessage;
+    return `${target} failed: ${error.name}${error.code ? ` ${error.code}` : ''} (${Math.round(durationMs)} ms)${formatTimings(timings)}`;
+};
+
+const FORMATTERS = { response: formatResponse, retry: formatRetry, error: formatError };
 
 /** One debug line for a diagnostics event, without the `ULTRATON <pid>:` prefix debuglog adds. Exported for tests. */
 export function formatDebugLine(kind: 'response' | 'retry' | 'error', message: Message, withPath: boolean): string {
     const { request } = message;
     const target = `${request.method} ${request.origin}${withPath ? request.path : ''}`;
-    if (kind === 'response') {
-        const { statusCode, durationMs, timings } = message as UltraTonRequestResponseMessage;
-        return `${target} -> ${statusCode} (${Math.round(durationMs)} ms)${formatTimings(timings)}`;
-    }
-    if (kind === 'retry') {
-        const { attempt, delayMs, statusCode, error } = message as UltraTonRequestRetryMessage;
-        return `${target} retry ${attempt} in ${delayMs} ms (${statusCode ?? error?.code ?? error?.name})`;
-    }
-    const { error, durationMs, timings } = message as UltraTonRequestErrorMessage;
-    return `${target} failed: ${error.name}${error.code ? ` ${error.code}` : ''} (${Math.round(durationMs)} ms)${formatTimings(timings)}`;
+    return FORMATTERS[kind](target, message);
 }
 
 const log = debuglog('ultraton');

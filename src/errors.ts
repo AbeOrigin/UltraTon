@@ -168,6 +168,20 @@ export class UltraTonHttpError extends SecureHttpError {
 /** The `name` of every error class above: what isUltraTonError recognizes an error by. */
 const ERROR_NAMES = new Set(['SecureHttpError', 'UltraTonNetworkError', 'UltraTonNetworkTimeoutError', 'UltraTonMemoryError', 'UltraTonParseError', 'UltraTonRedirectError', 'UltraTonHttpError']);
 
+/** What ultraTonCode answers for anything that is not one of our errors (a code can be any value, even undefined). */
+const NOT_OURS = Symbol('not an UltraTon error');
+
+/** The `code` of an error with the name of one of ours; NOT_OURS for anything else, or when a property cannot be read. */
+function ultraTonCode(err: unknown): unknown {
+    if (typeof err !== 'object' || err === null) return NOT_OURS;
+    try {
+        const { name, code } = err as { name?: unknown; code?: unknown };
+        return typeof name === 'string' && ERROR_NAMES.has(name) ? code : NOT_OURS;
+    } catch {
+        return NOT_OURS;
+    }
+}
+
 /**
  * Whether `err` is an error UltraTon raised, optionally one with the given `code`. Judged by shape (`name` and `code`),
  * not by class, so it also recognizes errors from another copy of the package in `node_modules`. Never throws: anything
@@ -176,14 +190,8 @@ const ERROR_NAMES = new Set(['SecureHttpError', 'UltraTonNetworkError', 'UltraTo
  * `err.code` for it.
  */
 export function isUltraTonError(err: unknown, code?: Exclude<UltraTonErrorCode, 'ERR_ULTRATON_OPTION_RANGE'>): err is SecureHttpError {
-    if (typeof err !== 'object' || err === null) return false;
-    try {
-        const { name, code: actual } = err as { name?: unknown; code?: unknown };
-        if (typeof name !== 'string' || !ERROR_NAMES.has(name)) return false;
-        return code === undefined || actual === code;
-    } catch {
-        return false;
-    }
+    const actual = ultraTonCode(err);
+    return actual !== NOT_OURS && (code === undefined || actual === code);
 }
 
 // Codes Node and OpenSSL use when a TLS handshake or certificate check fails.
@@ -203,6 +211,12 @@ function isTlsError(err: { code?: unknown; library?: unknown; message?: unknown 
     return typeof err.message === 'string' && OPENSSL_MESSAGE.test(err.message);
 }
 
+/** Already ours, or a caller's abort: what toNetworkError leaves as it is. */
+const passesThrough = (err: unknown): boolean => err instanceof SecureHttpError || (err instanceof Error && err.name === 'AbortError');
+
+/** The error's own non-empty string `code`, or `'UNKNOWN'`. */
+const codeOf = (raw: { code?: unknown }): string => (typeof raw.code === 'string' && raw.code !== '' ? raw.code : 'UNKNOWN');
+
 /**
  * Maps a raw socket, connect or TLS error to an UltraTonNetworkError whose message carries only the error code:
  * Node's own messages embed the resolved IP and port (`connect ECONNREFUSED 10.0.0.5:8080`), which would leak internal
@@ -210,11 +224,10 @@ function isTlsError(err: { code?: unknown; library?: unknown; message?: unknown 
  * Errors that are already SecureHttpError and caller aborts (AbortError) pass through unchanged.
  */
 export function toNetworkError(err: unknown): unknown {
-    if (err instanceof SecureHttpError) return err;
-    if (err instanceof Error && err.name === 'AbortError') return err;
+    if (passesThrough(err)) return err;
 
     const raw = (typeof err === 'object' && err !== null ? err : {}) as { code?: unknown; library?: unknown; message?: unknown };
-    const code = typeof raw.code === 'string' && raw.code !== '' ? raw.code : 'UNKNOWN';
+    const code = codeOf(raw);
     const kind = isTlsError(raw) ? 'TLS handshake failed' : 'Connection failed';
     return new UltraTonNetworkError(`UltraTon: ${kind} (${code}).`, { cause: err, code });
 }

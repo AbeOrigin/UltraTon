@@ -9,71 +9,77 @@ const client = new UltraTonClient({
   permitReservedIps: true           // REQUIRED: Allow testing against localhost server
 });
 
+/** One hostile endpoint: what to announce, the request, what a request that gets through means, and what each error means. */
+interface Attack {
+  start: string;
+  request: () => Promise<unknown>;
+  bypassed: string;
+  verdict: (error: any) => string[];
+}
+
+const unexpected = (error: any): string[] => [`⚠️ UNEXPECTED ERROR BEHAVIOR: ${error.name} - ${error.message}\n`];
+
+const ATTACKS: Attack[] = [
+  // 1. OOM Attack Test
+  {
+    start: 'Testing: [GET] /attack/oom (Validating maxBodySize kill switch)',
+    request: () => client.get('/attack/oom'),
+    bypassed: '❌ FAIL: OOM Test returned a full response. Memory shield bypassed!',
+    verdict: (error) => error.name === 'UltraTonMemoryError' || (error.message && error.message.includes('size'))
+      ? [`✅ PASS: Blocked OOM Attack. Engine threw: ${error.message}\n`]
+      : unexpected(error),
+  },
+  // 2. Slowloris / Tarpit Test
+  {
+    start: 'Testing: [GET] /attack/slowloris (Validating strict timeout sockets)',
+    request: () => client.get('/attack/slowloris'),
+    bypassed: '❌ FAIL: Slowloris connection stayed alive past timeout boundary!',
+    // Expected to time out and return UltraTonNetworkTimeoutError
+    verdict: (error) => (error.name && error.name.includes('Timeout')) || (error.message && error.message.toLowerCase().includes('timeout'))
+      ? [`✅ PASS: Blocked Slowloris Tarpit. Engine threw: ${error.message}\n`]
+      : unexpected(error),
+  },
+  // 3. Infinite Redirect Loop Test
+  {
+    start: 'Testing: [GET] /attack/redirect-loop (Validating MAX_REDIRECTS_CEILING)',
+    request: () => client.get('/attack/redirect-loop'),
+    bypassed: '❌ FAIL: Escaped redirect boundary and completed request!',
+    // Expected to fail with UltraTonRedirectError
+    verdict: (error) => error.name === 'UltraTonRedirectError' || (error.message && error.message.includes('redirect'))
+      ? [`✅ PASS: Blocked Infinite Redirect. Engine threw: ${error.message}\n`]
+      : unexpected(error),
+  },
+  // 4. SSRF & Cross-Domain Credential Leak Test
+  {
+    start: 'Testing: [GET] /attack/ssrf-initial (Validating Authorization header stripping)',
+    request: () => client.get('/attack/ssrf-initial', { headers: { 'Authorization': 'Bearer SUPER_SECRET_ENTERPRISE_TOKEN' } }),
+    bypassed: '❌ FAIL: SSRF trap completed without error!',
+    verdict: (error) => {
+      // Node.js 20+ aggregates IPv4 and IPv6 connection failures into an AggregateError with an empty message
+      const errorMsg = error.message || (error.errors ? error.errors.map((e: any) => e.message).join(', ') : '');
+      if (!errorMsg.includes('ECONNREFUSED') && error.name !== 'SecureHttpError') return [`⚠️ UNEXPECTED ERROR BEHAVIOR: ${error.stack}\n`];
+      return [
+        `✅ PASS: SSRF redirect intercepted. Engine bubbled: ${error.name} - ${errorMsg}\n`,
+        `👉 Check server logs to ensure the 'Authorization' header was safely stripped!\n`,
+      ];
+    },
+  },
+];
+
+/** Sends one attack; a request that gets through is a failure, an error is judged by the attack's verdict. */
+async function attempt(attack: Attack): Promise<void> {
+  console.log(attack.start);
+  try {
+    await attack.request();
+    console.error(attack.bypassed);
+  } catch (error: any) {
+    attack.verdict(error).forEach((line) => console.log(line));
+  }
+}
+
 async function runTests() {
   console.log('🛡️ Starting UltraTon Hostile Environment Tests...\n');
-
-  // 1. OOM Attack Test
-  try {
-    console.log('Testing: [GET] /attack/oom (Validating maxBodySize kill switch)');
-    await client.get('/attack/oom');
-    console.error('❌ FAIL: OOM Test returned a full response. Memory shield bypassed!');
-  } catch (error: any) {
-    if (error.name === 'UltraTonMemoryError' || (error.message && error.message.includes('size'))) {
-      console.log(`✅ PASS: Blocked OOM Attack. Engine threw: ${error.message}\n`);
-    } else {
-      console.log(`⚠️ UNEXPECTED ERROR BEHAVIOR: ${error.name} - ${error.message}\n`);
-    }
-  }
-
-  // 2. Slowloris / Tarpit Test
-  try {
-    console.log('Testing: [GET] /attack/slowloris (Validating strict timeout sockets)');
-    await client.get('/attack/slowloris');
-    console.error('❌ FAIL: Slowloris connection stayed alive past timeout boundary!');
-  } catch (error: any) {
-    // Expected to time out and return UltraTonNetworkTimeoutError
-    if ((error.name && error.name.includes('Timeout')) || (error.message && error.message.toLowerCase().includes('timeout'))) {
-      console.log(`✅ PASS: Blocked Slowloris Tarpit. Engine threw: ${error.message}\n`);
-    } else {
-      console.log(`⚠️ UNEXPECTED ERROR BEHAVIOR: ${error.name} - ${error.message}\n`);
-    }
-  }
-
-  // 3. Infinite Redirect Loop Test
-  try {
-    console.log('Testing: [GET] /attack/redirect-loop (Validating MAX_REDIRECTS_CEILING)');
-    await client.get('/attack/redirect-loop');
-    console.error('❌ FAIL: Escaped redirect boundary and completed request!');
-  } catch (error: any) {
-    // Expected to fail with UltraTonRedirectError
-    if (error.name === 'UltraTonRedirectError' || (error.message && error.message.includes('redirect'))) {
-      console.log(`✅ PASS: Blocked Infinite Redirect. Engine threw: ${error.message}\n`);
-    } else {
-      console.log(`⚠️ UNEXPECTED ERROR BEHAVIOR: ${error.name} - ${error.message}\n`);
-    }
-  }
-
-  // 4. SSRF & Cross-Domain Credential Leak Test
-  try {
-    console.log('Testing: [GET] /attack/ssrf-initial (Validating Authorization header stripping)');
-    await client.get('/attack/ssrf-initial', {
-      headers: {
-        'Authorization': 'Bearer SUPER_SECRET_ENTERPRISE_TOKEN'
-      }
-    });
-    console.error('❌ FAIL: SSRF trap completed without error!');
-  } catch (error: any) {
-    // Node.js 20+ aggregates IPv4 and IPv6 connection failures into an AggregateError with an empty message
-    const errorMsg = error.message || (error.errors ? error.errors.map((e: any) => e.message).join(', ') : '');
-    
-    if (errorMsg.includes('ECONNREFUSED') || error.name === 'SecureHttpError') {
-      console.log(`✅ PASS: SSRF redirect intercepted. Engine bubbled: ${error.name} - ${errorMsg}\n`);
-      console.log(`👉 Check server logs to ensure the 'Authorization' header was safely stripped!\n`);
-    } else {
-      console.log(`⚠️ UNEXPECTED ERROR BEHAVIOR: ${error.stack}\n`);
-    }
-  }
-
+  for (const attack of ATTACKS) await attempt(attack);
   console.log('🏁 All hostile integrations tested.');
 }
 
