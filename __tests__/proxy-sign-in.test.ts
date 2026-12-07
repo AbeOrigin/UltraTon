@@ -267,6 +267,12 @@ describe('proxy.negotiate: opt-in and refusals', () => {
         await failsWith(open(p.config(negotiate)), 'ERR_ULTRATON_PROXY', 'UltraTon: The proxy sent a malformed response.');
         assert.equal(p.requests[0].length, 1);
     });
+    it('a connection that ends while the function runs is a failed sign-in once the function answers', async (t) => {
+        const p = await scriptedProxy(t, [[{ send: r407('Proxy-Authenticate: NTLM'), close: true }], [{ send: '', close: true }]]);
+        const negotiate: UltraTonProxyNegotiate = () => ({ scheme: 'NTLM', step: async () => { await sleep(60); return 'dDE='; } });
+        await failsWith(open(p.config(negotiate)), 'ERR_ULTRATON_PROXY_AUTH', signInFailure('connection closed'));
+        assert.equal(p.requests.length, 2);
+    });
 });
 
 describe('proxy.negotiate: what the function returns is read once and checked', () => {
