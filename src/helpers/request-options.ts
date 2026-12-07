@@ -11,17 +11,18 @@ import { discardBody, isStreamBody, StreamedBody } from './request-body.ts';
  * @throws {TypeError} Synchronously throws if the value is defined but breaches the expected type.
  * @returns {boolean} `true` if the value exists and is valid. `false` if `undefined`.
  */
+const TYPE_CHECKS: Record<'string' | 'number' | 'object' | 'boolean', (value: unknown) => boolean> = {
+    object: value => typeof value === 'object' && value !== null && !Array.isArray(value),
+    number: value => typeof value === 'number' && !Number.isNaN(value),
+    string: value => typeof value === 'string',
+    boolean: value => typeof value === 'boolean',
+};
+
 function validateType(propName: string, value: unknown, expectedType: 'string' | 'number' | 'object' | 'boolean'): boolean {
     if (value === undefined) return false;
-
-    const isValid = expectedType === 'object' ? typeof value === 'object' && value !== null && !Array.isArray(value)
-        : expectedType === 'number' ? typeof value === 'number' && !Number.isNaN(value)
-        : typeof value === expectedType;
-
-    if (!isValid) {
+    if (!TYPE_CHECKS[expectedType](value)) {
         throw new TypeError(`UltraTon: Expected '${propName}' to be a ${expectedType}, received ${typeof value}`);
     }
-
     return true;
 }
 
@@ -43,16 +44,19 @@ function intOption(propName: string, value: unknown, fallback: number, max = INT
 function isReservedIpEntry(entry: unknown): entry is string {
     if (typeof entry !== 'string') return false;
     if (isIP(entry) !== 0) return true;
-
     const slash = entry.indexOf('/');
-    if (slash !== -1) {
-        const family = isIP(entry.slice(0, slash));
-        const prefix = entry.slice(slash + 1);
-        return family !== 0 && /^\d{1,3}$/.test(prefix) && Number(prefix) <= (family === 4 ? 32 : 128);
-    }
-
-    return /^[a-z0-9.-]+$/i.test(entry) && !entry.startsWith('.') && !entry.endsWith('.');
+    if (slash !== -1) return isCidr(entry, slash);
+    return isHostname(entry);
 }
+
+/** `ip/prefix`: the prefix is 0-32 for a v4 address and 0-128 for a v6 one. */
+function isCidr(entry: string, slash: number): boolean {
+    const family = isIP(entry.slice(0, slash));
+    const prefix = entry.slice(slash + 1);
+    return family !== 0 && /^\d{1,3}$/.test(prefix) && Number(prefix) <= (family === 4 ? 32 : 128);
+}
+
+const isHostname = (entry: string): boolean => /^[a-z0-9.-]+$/i.test(entry) && !entry.startsWith('.') && !entry.endsWith('.');
 
 // Lists this module validated, copied and froze. The client's allowlist comes back with every request it merges into;
 // a frozen list cannot change, so it is returned as is instead of being validated and copied again.
@@ -99,53 +103,66 @@ function assertPlainHeaders(headers: unknown): void {
  */
 function sanitizeHeaders(rawHeaders: Record<string, unknown>): Record<string, string | string[]> {
     const sanitized: Record<string, string | string[]> = {};
-    const crlfRegex = /[\r\n\0]/;
 
     for (const key in rawHeaders) {
         if (!Object.prototype.hasOwnProperty.call(rawHeaders, key)) continue;
 
-        // Prototype pollution prevention, on the lowercased key that is assigned below: '__PROTO__' would otherwise
-        // become sanitized['__proto__'] and set the prototype of the headers object.
         const lowerKey = key.toLowerCase();
-        if (lowerKey === '__proto__' || lowerKey === 'constructor' || lowerKey === 'prototype') continue;
+        if (PROTOTYPE_KEYS.has(lowerKey)) continue;
 
-        if (crlfRegex.test(lowerKey)) {
-            throw new TypeError(`UltraTon: Header key '${key}' contains invalid CRLF characters.`);
-        }
-        // HTTP/2 pseudo-headers (:authority, :path, ...) belong to the client; a caller must not be able to set them.
-        if (lowerKey.startsWith(':')) {
-            throw new TypeError(`UltraTon: Header key '${key}' is an HTTP/2 pseudo-header and cannot be set.`);
-        }
-
-        const value = rawHeaders[key];
-        let normalizedValue = value;
-
-        if ((typeof value === 'number' && !Number.isNaN(value)) || typeof value === 'boolean') {
-            normalizedValue = String(value);
-        }
-
-        if (typeof normalizedValue === 'string') {
-            if (crlfRegex.test(normalizedValue)) {
-                throw new TypeError(`UltraTon: Header value for '${key}' contains invalid CRLF characters.`);
-            }
-            sanitized[lowerKey] = normalizedValue;
-        } else if (Array.isArray(normalizedValue)) {
-            const sanitizedVal: string[] = [];
-            for (let item of normalizedValue) {
-                if ((typeof item === 'number' && !Number.isNaN(item)) || typeof item === 'boolean') {
-                    item = String(item);
-                }
-                if (typeof item === 'string') {
-                    if (crlfRegex.test(item)) {
-                        throw new TypeError(`UltraTon: Header array value for '${key}' contains invalid CRLF characters.`);
-                    }
-                    sanitizedVal.push(item);
-                }
-            }
-            sanitized[lowerKey] = sanitizedVal;
-        }
+        assertHeaderName(key, lowerKey);
+        const clean = sanitizeHeaderValue(key, rawHeaders[key]);
+        if (clean === undefined) continue;
+        sanitized[lowerKey] = clean;
     }
 
+    return sanitized;
+}
+
+const CRLF = /[\r\n\0]/;
+
+// Prototype pollution prevention, on the lowercased key that is assigned: '__PROTO__' would otherwise become
+// sanitized['__proto__'] and set the prototype of the headers object.
+const PROTOTYPE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+const isScalarHeader = (value: unknown): boolean => (typeof value === 'number' && !Number.isNaN(value)) || typeof value === 'boolean';
+/** A number or a boolean as the string it is sent as; anything else as it is. */
+const headerText = (value: unknown): unknown => isScalarHeader(value) ? String(value) : value;
+
+/** @throws {TypeError} For a name with CR, LF or NUL, and for an HTTP/2 pseudo-header (:authority, :path, ...): those belong to the client. */
+function assertHeaderName(key: string, lowerKey: string): void {
+    if (CRLF.test(lowerKey)) {
+        throw new TypeError(`UltraTon: Header key '${key}' contains invalid CRLF characters.`);
+    }
+    if (lowerKey.startsWith(':')) {
+        throw new TypeError(`UltraTon: Header key '${key}' is an HTTP/2 pseudo-header and cannot be set.`);
+    }
+}
+
+/** A header value as a string or a list of strings; `undefined` for any other type, which is dropped. */
+function sanitizeHeaderValue(key: string, value: unknown): string | string[] | undefined {
+    const text = headerText(value);
+    if (typeof text === 'string') {
+        if (CRLF.test(text)) {
+            throw new TypeError(`UltraTon: Header value for '${key}' contains invalid CRLF characters.`);
+        }
+        return text;
+    }
+    if (Array.isArray(text)) return sanitizeHeaderList(key, text);
+    return undefined;
+}
+
+/** The strings of a header list, numbers and booleans as strings; any other item is dropped. */
+function sanitizeHeaderList(key: string, items: unknown[]): string[] {
+    const sanitized: string[] = [];
+    for (const raw of items) {
+        const item = headerText(raw);
+        if (typeof item !== 'string') continue;
+        if (CRLF.test(item)) {
+            throw new TypeError(`UltraTon: Header array value for '${key}' contains invalid CRLF characters.`);
+        }
+        sanitized.push(item);
+    }
     return sanitized;
 }
 
@@ -160,12 +177,22 @@ type HeadersFunction = (context: UltraTonHeadersContext) => unknown;
  */
 function evaluateHeaders(fn: HeadersFunction, context: UltraTonHeadersContext): Record<string, string | string[]> {
     const result = fn(context);
-    if (typeof result !== 'object' || result === null || Array.isArray(result) || typeof (result as { then?: unknown }).then === 'function') {
-        const received = result === null ? 'null' : Array.isArray(result) ? 'an array' : typeof result === 'object' ? 'a Promise; it must be synchronous' : typeof result;
-        throw new TypeError(`UltraTon: Expected the 'headers' function to return a plain object, received ${received}.`);
+    if (!isHeadersObject(result)) {
+        throw new TypeError(`UltraTon: Expected the 'headers' function to return a plain object, received ${describeHeadersResult(result)}.`);
     }
     assertPlainHeaders(result);
     return sanitizeHeaders(result as Record<string, unknown>);
+}
+
+/** An object that is neither an array nor a thenable: a Promise would only be read as no headers at all. */
+const isHeadersObject = (result: unknown): boolean => typeof result === 'object' && result !== null && !Array.isArray(result)
+    && typeof (result as { then?: unknown }).then !== 'function';
+
+function describeHeadersResult(result: unknown): string {
+    if (result === null) return 'null';
+    if (Array.isArray(result)) return 'an array';
+    if (typeof result === 'object') return 'a Promise; it must be synchronous';
+    return typeof result;
 }
 
 const USER_AGENT_TWICE = "UltraTon: Set the user agent with either 'userAgent' or a 'user-agent' header, not both.";
@@ -239,10 +266,10 @@ function assertKnownOptions(options: object): void {
     }
 }
 
-const isBody = (body: unknown): boolean => typeof body === 'string' || body instanceof Uint8Array
-    || body instanceof Blob || body instanceof FormData || body instanceof URLSearchParams || isStreamBody(body)
-    // Already resolved: what the engines pass back through buildSafeRequestOptions.
-    || body instanceof StreamedBody;
+/** Besides a string: what a body can be an instance of. StreamedBody is a body already resolved, as the engines pass it back through buildSafeRequestOptions. */
+const BODY_CLASSES = [Uint8Array, Blob, FormData, URLSearchParams, StreamedBody];
+
+const isBody = (body: unknown): boolean => typeof body === 'string' || BODY_CLASSES.some(Class => body instanceof Class) || isStreamBody(body);
 
 /** @throws {TypeError} If more than one of `json`, `form` and `body` is set, or `body` is of a type it cannot be. */
 function assertBodyOptions(options: { json?: unknown; form?: unknown; body?: unknown }): void {
@@ -254,8 +281,10 @@ function assertBodyOptions(options: { json?: unknown; form?: unknown; body?: unk
     }
 }
 
-const hasContentType = (headers: unknown): boolean => isPlainObject(headers)
-    && Object.keys(headers).some(key => key.toLowerCase() === 'content-type' && headers[key] !== undefined);
+const setsHeader = (headers: Record<string, unknown>, name: string): boolean =>
+    Object.keys(headers).some(key => key.toLowerCase() === name && headers[key] !== undefined);
+
+const hasContentType = (headers: unknown): boolean => isPlainObject(headers) && setsHeader(headers, 'content-type');
 
 /**
  * The caller's own `content-length` for a streamed body, or `undefined` (then it is sent chunked). Only the request's
@@ -265,14 +294,23 @@ const hasContentType = (headers: unknown): boolean => isPlainObject(headers)
 function declaredContentLength(headers: unknown): number | undefined {
     if (!isPlainObject(headers)) return undefined;
     // null is dropped like undefined, as sanitizeHeaders does for every other header.
-    const key = Object.keys(headers).find(name => name.toLowerCase() === 'content-length' && headers[name] !== undefined && headers[name] !== null);
+    const key = Object.keys(headers).find(name => isLengthHeader(headers, name));
     if (key === undefined) return undefined;
     const value = headers[key];
-    const length = typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : typeof value === 'number' ? value : NaN;
+    const length = lengthOf(value);
     if (!Number.isSafeInteger(length) || length < 0) {
         throw new TypeError(`UltraTon: Expected 'content-length' to be a non-negative integer to send a streamed body with it, received ${describeValue(value)}.`);
     }
     return length;
+}
+
+const isLengthHeader = (headers: Record<string, unknown>, name: string): boolean =>
+    name.toLowerCase() === 'content-length' && headers[name] !== undefined && headers[name] !== null;
+
+/** A content-length value as a number: the digits of a string, or a number as it is; NaN for anything else. */
+function lengthOf(value: unknown): number {
+    if (typeof value === 'string') return /^\d+$/.test(value) ? Number(value) : NaN;
+    return typeof value === 'number' ? value : NaN;
 }
 
 /** An object whose prototype is `Object.prototype` or `null`: not an array, a class instance, a Map or a Headers. */
@@ -281,6 +319,9 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
     const proto: unknown = Object.getPrototypeOf(value);
     return proto === Object.prototype || proto === null;
 }
+
+/** An `options` argument: an object that is not null or an array. Anything else is left for withMethod to reject with its usual message. */
+const isOptionsBag = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 
 /**
  * A copy of the object's own enumerable properties on a null-prototype object. Every options object is read through
@@ -372,32 +413,52 @@ export function resolveRequestBody(options: InternalRequestOptions): ResolvedBod
     const { json, form, body } = options;
     // withMethod's copy, as it is: json, form and body are undefined, the rest is what the caller set.
     if (json === undefined && form === undefined && body === undefined) return { options: options as ResolvedRequestOptions };
-    if (options.method === 'GET' || options.method === 'HEAD') {
+    assertMethodTakesBody(options.method);
+    if (form !== undefined) return resolveForm(options, form);
+    if (body !== undefined) return resolveBody(options, body);
+    return resolveJson(options, json);
+}
+
+function assertMethodTakesBody(method: unknown): void {
+    if (method === 'GET' || method === 'HEAD') {
         throw new TypeError('UltraTon: GET and HEAD requests cannot have a body.');
     }
+}
 
-    if (form !== undefined) {
-        const encoded = Buffer.from(searchParams('form', 'form field', form).toString());
-        return { options: withResolvedBody(options, encoded), contentType: hasContentType(options.headers) ? undefined : FORM_CONTENT_TYPE };
-    }
+function resolveForm(options: InternalRequestOptions, form: unknown): ResolvedBody {
+    const encoded = Buffer.from(searchParams('form', 'form field', form).toString());
+    return { options: withResolvedBody(options, encoded), contentType: hasContentType(options.headers) ? undefined : FORM_CONTENT_TYPE };
+}
+
+/** A `body` that is set: bytes already in memory and a stream are sync; the platform's own bodies are read by resolvePlatformBody. */
+function resolveBody(options: InternalRequestOptions, body: unknown): ResolvedBody | Promise<ResolvedBody> {
     if (typeof body === 'string' || body instanceof Uint8Array) {
         return { options: withResolvedBody(options, Buffer.isBuffer(body) ? body : Buffer.from(body)) };
     }
     if (isStreamBody(body)) {
         return { options: withResolvedBody(options, new StreamedBody(body, declaredContentLength(options.headers))) };
     }
-    if (body !== undefined) {
-        if (body instanceof FormData && hasContentType(options.headers)) {
-            throw new TypeError("UltraTon: A FormData body sets its own content-type (with the multipart boundary); remove the 'content-type' header.");
-        }
-        // A Blob may be a whole file: an already aborted request must not read it into memory first.
-        if (options.signal instanceof AbortSignal) options.signal.throwIfAborted();
-        // ponytail: a subclass that overrides iteration or toString shapes its own bytes; it is the caller's body anyway.
-        const encoded = new Response(body);
-        const contentType = hasContentType(options.headers) ? undefined : encoded.headers.get('content-type') ?? undefined;
-        return encoded.arrayBuffer().then(bytes => ({ options: withResolvedBody(options, Buffer.from(bytes)), contentType }));
-    }
+    return resolvePlatformBody(options, body);
+}
 
+/** A Blob, FormData or URLSearchParams: encoded by the platform's Response, which also says the content-type it implies. */
+function resolvePlatformBody(options: InternalRequestOptions, body: unknown): Promise<ResolvedBody> {
+    if (body instanceof FormData && hasContentType(options.headers)) {
+        throw new TypeError("UltraTon: A FormData body sets its own content-type (with the multipart boundary); remove the 'content-type' header.");
+    }
+    // A Blob may be a whole file: an already aborted request must not read it into memory first.
+    if (options.signal instanceof AbortSignal) options.signal.throwIfAborted();
+    // ponytail: a subclass that overrides iteration or toString shapes its own bytes; it is the caller's body anyway.
+    const encoded = new Response(body as BodyInit);
+    const contentType = implicitContentType(options.headers, encoded);
+    return encoded.arrayBuffer().then(bytes => ({ options: withResolvedBody(options, Buffer.from(bytes)), contentType }));
+}
+
+/** The request's own content-type wins; otherwise the one the platform's Response implies for the body, if any. */
+const implicitContentType = (headers: unknown, encoded: Response): string | undefined =>
+    hasContentType(headers) ? undefined : encoded.headers.get('content-type') ?? undefined;
+
+function resolveJson(options: InternalRequestOptions, json: unknown): ResolvedBody {
     let serialized: string | undefined;
     try {
         serialized = JSON.stringify(json);
@@ -419,20 +480,23 @@ export function resolveRequestBody(options: InternalRequestOptions): ResolvedBod
  */
 export function splitStreamOptions(options: unknown): { method: string; maxBodySize?: number; rest: unknown } {
     // Not an object: left for withMethod to reject with its usual message.
-    if (typeof options !== 'object' || options === null || Array.isArray(options)) return { method: 'GET', rest: options };
-    const own = ownOptions(options as Record<string, unknown>);
-    const { method = 'GET', maxBodySize, ...rest } = own;
+    if (!isOptionsBag(options)) return { method: 'GET', rest: options };
+    const { method = 'GET', maxBodySize, ...rest } = ownOptions(options);
     try {
-        if (rest.discardBody !== undefined) {
-            throw new TypeError("UltraTon: 'discardBody' is not an option of stream(): its body is yours to read, or to cancel().");
-        }
-        methodOption(method);
-        if (maxBodySize !== undefined) intOption('maxBodySize', maxBodySize, 0, Number.MAX_SAFE_INTEGER);
+        assertStreamOptions(rest, method, maxBodySize);
     } catch (err) {
         discardBody(rest.body);
         throw err;
     }
     return { method: method as string, maxBodySize: maxBodySize as number | undefined, rest };
+}
+
+function assertStreamOptions(rest: Record<string, unknown>, method: unknown, maxBodySize: unknown): void {
+    if (rest.discardBody !== undefined) {
+        throw new TypeError("UltraTon: 'discardBody' is not an option of stream(): its body is yours to read, or to cancel().");
+    }
+    methodOption(method);
+    if (maxBodySize !== undefined) intOption('maxBodySize', maxBodySize, 0, Number.MAX_SAFE_INTEGER);
 }
 
 /** The most bytes of one event's line or data that `client.events()` buffers unless `maxEventSize` says otherwise. */
@@ -455,8 +519,8 @@ export function maxEventSizeOption(value: unknown): number {
 export function splitEventsOptions(options: unknown): { maxEventSize: number; rest: unknown } {
     if (options === undefined) options = {};
     // Not an object: left for withMethod to reject with its usual message.
-    if (typeof options !== 'object' || options === null || Array.isArray(options)) return { maxEventSize: DEFAULT_MAX_EVENT_SIZE, rest: options };
-    const { maxEventSize = DEFAULT_MAX_EVENT_SIZE, ...rest } = ownOptions(options as Record<string, unknown>);
+    if (!isOptionsBag(options)) return { maxEventSize: DEFAULT_MAX_EVENT_SIZE, rest: options };
+    const { maxEventSize = DEFAULT_MAX_EVENT_SIZE, ...rest } = ownOptions(options);
     try {
         maxEventSizeOption(maxEventSize);
     } catch (err) {
@@ -465,16 +529,18 @@ export function splitEventsOptions(options: unknown): { maxEventSize: number; re
     }
     const headers: unknown = rest.headers;
     // Not a plain object: left for stream() to reject with its usual message.
-    if (headers === undefined || isPlainObject(headers)) {
-        const own = (headers ?? {}) as Record<string, unknown>;
-        const sets = (name: string) => Object.keys(own).some(key => key.toLowerCase() === name && own[key] !== undefined);
-        rest.headers = {
-            ...(sets('accept') ? {} : { accept: 'text/event-stream' }),
-            ...(sets('cache-control') ? {} : { 'cache-control': 'no-cache' }),
-            ...own,
-        };
-    }
+    if (headers === undefined || isPlainObject(headers)) rest.headers = withEventStreamHeaders(headers);
     return { maxEventSize: maxEventSize as number, rest };
+}
+
+/** The headers of an event stream request: `accept` and `cache-control` unless the call sets them. */
+function withEventStreamHeaders(headers: Record<string, unknown> | undefined): Record<string, unknown> {
+    const own = headers ?? {};
+    return {
+        ...(setsHeader(own, 'accept') ? {} : { accept: 'text/event-stream' }),
+        ...(setsHeader(own, 'cache-control') ? {} : { 'cache-control': 'no-cache' }),
+        ...own,
+    };
 }
 
 /** The request options that apply to a WebSocket upgrade; the rest of REQUEST_OPTION_KEYS is refused by websocket(). */
@@ -492,22 +558,38 @@ const TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 export function splitWebSocketOptions(options: unknown): { protocols: readonly string[]; maxMessageSize: number; pingIntervalMs: number; rest: unknown } {
     if (options === undefined) options = {};
     // Not an object: left for withMethod to reject with its usual message.
-    if (typeof options !== 'object' || options === null || Array.isArray(options)) return { protocols: [], maxMessageSize: WS_MAX_MESSAGE_SIZE, pingIntervalMs: 0, rest: options };
-    const { protocols = [], maxMessageSize = WS_MAX_MESSAGE_SIZE, pingIntervalMs = 0, ...rest } = ownOptions(options as Record<string, unknown>);
-    for (const key of Object.keys(rest)) {
-        if (rest[key] === undefined || WEBSOCKET_REQUEST_KEYS.has(key)) continue;
-        // Anything else that is not a request option is left for the firewall's "Unknown option" and its hints.
-        if (key !== 'method' && !REQUEST_OPTION_KEYS.includes(key)) continue;
-        discardBody(rest.body);
-        throw new TypeError(`UltraTon: websocket() does not take '${key}': it sends one upgrade request, follows no redirect and has no body. It takes ${[...WEBSOCKET_REQUEST_KEYS, 'protocols', 'maxMessageSize', 'pingIntervalMs'].join(', ')}.`);
-    }
-    if (!Array.isArray(protocols) || protocols.some(name => typeof name !== 'string' || !TOKEN.test(name)) || new Set(protocols).size !== protocols.length) {
+    if (!isOptionsBag(options)) return { protocols: [], maxMessageSize: WS_MAX_MESSAGE_SIZE, pingIntervalMs: 0, rest: options };
+    const { protocols = [], maxMessageSize = WS_MAX_MESSAGE_SIZE, pingIntervalMs = 0, ...rest } = ownOptions(options);
+    assertWebSocketRequestOptions(rest);
+    if (!isProtocolList(protocols)) {
         throw new TypeError("UltraTon: Expected 'protocols' to be an array of distinct subprotocol names (tokens such as 'chat' or 'v2.json').");
     }
     intOption('maxMessageSize', maxMessageSize, WS_MAX_MESSAGE_SIZE, INT32_MAX, 1);
     intOption('pingIntervalMs', pingIntervalMs, 0);
     return { protocols: Object.freeze([...protocols as string[]]), maxMessageSize: maxMessageSize as number, pingIntervalMs: pingIntervalMs as number, rest };
 }
+
+/** Whether a request option of this name and value is one an upgrade request refuses. */
+function refusedByWebSocket(key: string, value: unknown): boolean {
+    if (value === undefined || WEBSOCKET_REQUEST_KEYS.has(key)) return false;
+    // Anything else that is not a request option is left for the firewall's "Unknown option" and its hints.
+    return key === 'method' || REQUEST_OPTION_KEYS.includes(key);
+}
+
+/** @throws {TypeError} For a request option that does not apply to an upgrade. A stream body is released first. */
+function assertWebSocketRequestOptions(rest: Record<string, unknown>): void {
+    for (const key of Object.keys(rest)) {
+        if (!refusedByWebSocket(key, rest[key])) continue;
+        discardBody(rest.body);
+        throw new TypeError(`UltraTon: websocket() does not take '${key}': it sends one upgrade request, follows no redirect and has no body. It takes ${[...WEBSOCKET_REQUEST_KEYS, 'protocols', 'maxMessageSize', 'pingIntervalMs'].join(', ')}.`);
+    }
+}
+
+const isToken = (name: unknown): boolean => typeof name === 'string' && TOKEN.test(name);
+
+/** An array of distinct subprotocol names. */
+const isProtocolList = (protocols: unknown): boolean =>
+    Array.isArray(protocols) && protocols.every(isToken) && new Set(protocols).size === protocols.length;
 
 /** How many pages `client.paginate()` fetches unless `maxPages` says otherwise. */
 const DEFAULT_MAX_PAGES = 100;
@@ -520,8 +602,15 @@ const DEFAULT_MAX_PAGES = 100;
  */
 export function splitPaginateOptions(options: unknown): { next?: (page: never) => unknown; maxPages: number; rest: unknown } {
     // Not an object: left for withMethod to reject with its usual message.
-    if (typeof options !== 'object' || options === null || Array.isArray(options)) return { maxPages: DEFAULT_MAX_PAGES, rest: options };
-    const { next, maxPages = DEFAULT_MAX_PAGES, ...rest } = ownOptions(options as Record<string, unknown>);
+    if (!isOptionsBag(options)) return { maxPages: DEFAULT_MAX_PAGES, rest: options };
+    const { next, maxPages = DEFAULT_MAX_PAGES, ...rest } = ownOptions(options);
+    assertPaginateOptions(rest, next);
+    intOption('maxPages', maxPages, DEFAULT_MAX_PAGES, Number.MAX_SAFE_INTEGER, 1);
+    return { next: next as ((page: never) => unknown) | undefined, maxPages: maxPages as number, rest };
+}
+
+/** @throws {TypeError} For a body, `discardBody` or a `next` that is not a function. A stream body is released first. */
+function assertPaginateOptions(rest: Record<string, unknown>, next: unknown): void {
     for (const key of ['json', 'form', 'body']) {
         if (rest[key] === undefined) continue;
         discardBody(rest.body);
@@ -531,8 +620,6 @@ export function splitPaginateOptions(options: unknown): { next?: (page: never) =
     if (next !== undefined && typeof next !== 'function') {
         throw new TypeError(`UltraTon: Expected 'next' to be a function, received ${describeValue(next)}.`);
     }
-    intOption('maxPages', maxPages, DEFAULT_MAX_PAGES, Number.MAX_SAFE_INTEGER, 1);
-    return { next: next as ((page: never) => unknown) | undefined, maxPages: maxPages as number, rest };
 }
 
 /** A `retry` option once validated: only what the caller set, lists copied and frozen. Merged and defaulted by retry.ts. */
@@ -570,11 +657,27 @@ export function retryOption(value: unknown): RetryInput | undefined {
         throw new TypeError(`UltraTon: Expected 'retry' to be a number or a plain object, received ${describeValue(value)}.`);
     }
     const raw = ownOptions(value);
+    assertRetryKeys(raw);
+    return Object.freeze(retryFields(raw));
+}
+
+function assertRetryKeys(raw: Record<string, unknown>): void {
     for (const key of Object.keys(raw)) {
         if (!RETRY_OPTION_KEYS.includes(key)) {
             throw new TypeError(`UltraTon: Unknown retry option '${key}'. Valid retry options: ${RETRY_OPTION_KEYS.join(', ')}.`);
         }
     }
+}
+
+const isStatusCode = (code: unknown): boolean => Number.isInteger(code) && (code as number) >= 400 && (code as number) <= 599;
+
+function onRetryOption(value: unknown): RetryInput['onRetry'] {
+    if (typeof value !== 'function') throw new TypeError(`UltraTon: Expected 'retry.onRetry' to be a function, received ${describeValue(value)}.`);
+    return value as RetryInput['onRetry'];
+}
+
+/** Only the fields the caller set, each validated, in the order retry.ts reads them. */
+function retryFields(raw: Record<string, unknown>): { -readonly [K in keyof RetryInput]: RetryInput[K] } {
     const retry: { -readonly [K in keyof RetryInput]: RetryInput[K] } = {};
     if (raw.limit !== undefined) retry.limit = intOption('retry.limit', raw.limit, 0, MAX_RETRIES);
     if (raw.maxDelayMs !== undefined) retry.maxDelayMs = intOption('retry.maxDelayMs', raw.maxDelayMs, 0);
@@ -582,13 +685,10 @@ export function retryOption(value: unknown): RetryInput | undefined {
         retry.methods = listOption('retry.methods', raw.methods, isMethod, 'an array of HTTP methods in uppercase');
     }
     if (raw.statusCodes !== undefined) {
-        retry.statusCodes = listOption('retry.statusCodes', raw.statusCodes, c => Number.isInteger(c) && (c as number) >= 400 && (c as number) <= 599, 'an array of integers from 400 to 599');
+        retry.statusCodes = listOption('retry.statusCodes', raw.statusCodes, isStatusCode, 'an array of integers from 400 to 599');
     }
-    if (raw.onRetry !== undefined) {
-        if (typeof raw.onRetry !== 'function') throw new TypeError(`UltraTon: Expected 'retry.onRetry' to be a function, received ${describeValue(raw.onRetry)}.`);
-        retry.onRetry = raw.onRetry as RetryInput['onRetry'];
-    }
-    return Object.freeze(retry);
+    if (raw.onRetry !== undefined) retry.onRetry = onRetryOption(raw.onRetry);
+    return retry;
 }
 
 /**
@@ -619,12 +719,15 @@ const describeValue = (value: unknown): string => {
     if (value === null) return 'null';
     if (Array.isArray(value)) return 'an array';
     if (typeof value === 'number') return String(value);
-    if (typeof value === 'object') {
-        const name = (Object.getPrototypeOf(value) as { constructor?: { name?: string } } | null)?.constructor?.name || 'null-prototype object';
-        return `${/^[aeiou]/i.test(name) ? 'an' : 'a'} ${name}`;
-    }
+    if (typeof value === 'object') return describeObject(value);
     return typeof value;
 };
+
+/** `a Map`, `an Object`; `a null-prototype object` when the prototype has no constructor name. */
+function describeObject(value: object): string {
+    const name = (Object.getPrototypeOf(value) as { constructor?: { name?: string } } | null)?.constructor?.name || 'null-prototype object';
+    return `${/^[aeiou]/i.test(name) ? 'an' : 'a'} ${name}`;
+}
 
 function pairValue(label: string, key: string, value: unknown): string {
     if (typeof value === 'string') return value;
@@ -646,12 +749,14 @@ function searchParams(option: 'query' | 'form', label: string, value: unknown): 
         throw new TypeError(`UltraTon: Expected '${option}' to be a plain object or URLSearchParams, received ${describeValue(value)}.`);
     }
     const params = new URLSearchParams();
-    for (const key of Object.keys(value)) {
-        const item = value[key];
-        if (item === undefined) continue;
-        for (const entry of Array.isArray(item) ? item : [item]) params.append(key, pairValue(label, key, entry));
-    }
+    for (const key of Object.keys(value)) appendPairs(params, label, key, value[key]);
     return params;
+}
+
+/** Appends the pairs of one key: an array repeats it, `undefined` adds nothing. */
+function appendPairs(params: URLSearchParams, label: string, key: string, item: unknown): void {
+    if (item === undefined) return;
+    for (const entry of Array.isArray(item) ? item : [item]) params.append(key, pairValue(label, key, entry));
 }
 
 /**
@@ -688,45 +793,66 @@ export function buildSafeRequestOptions(options: InternalRequestOptions | Resolv
 
     // No prototype either: an option it leaves out (auth, signal, headers) reads as undefined, never as an inherited value.
     const safeOptions: Record<string, unknown> = Object.create(null);
-
-    if (validateType('method', options.method, 'string')) safeOptions.method = options.method;
-    if (validateType('auth', options.auth, 'string')) safeOptions.auth = options.auth;
-    if (options.signal !== undefined) {
-        // Anything else would only fail later, deep in the engine, with an unrelated message (or never abort).
-        if (!(options.signal instanceof AbortSignal)) {
-            const received = options.signal === null ? 'null' : typeof options.signal;
-            throw new TypeError(`UltraTon: Expected 'signal' to be an AbortSignal, received ${received}.`);
-        }
-        safeOptions.signal = options.signal;
-    }
-    if (validateType('headers', options.headers, 'object')) {
-        assertPlainHeaders(options.headers);
-        safeOptions.headers = sanitizeHeaders(options.headers as Record<string, unknown>);
-    }
-
-    // Defaults when unset: 2MB body, 10s idle, 30s total, no redirects. 0 disables the two timeouts.
-    safeOptions.decompress = validateType('decompress', options.decompress, 'boolean') ? options.decompress : true;
-    safeOptions.maxBodySize = intOption('maxBodySize', options.maxBodySize, 2 * 1024 * 1024);
-    // No default: unset means no limit, as for a buffered body before this option existed.
-    if (options.maxRequestBodySize !== undefined) {
-        safeOptions.maxRequestBodySize = intOption('maxRequestBodySize', options.maxRequestBodySize, 0, Number.MAX_SAFE_INTEGER);
-    }
-    safeOptions.socketTimeoutMs = intOption('socketTimeoutMs', options.socketTimeoutMs, 10_000);
-    safeOptions.timeoutMs = intOption('timeoutMs', options.timeoutMs, DEFAULT_TIMEOUT_MS);
-    safeOptions.maxRedirects = intOption('maxRedirects', options.maxRedirects, 0, MAX_REDIRECTS_CEILING);
-    if (options.redirectHeaders !== undefined && options.redirectHeaders !== 'all' && options.redirectHeaders !== 'safe') {
-        const value: unknown = options.redirectHeaders;
-        const received = value === null ? 'null' : typeof value === 'string' ? `'${value}'` : typeof value;
-        throw new TypeError(`UltraTon: Expected 'redirectHeaders' to be 'all' or 'safe', received ${received}.`);
-    }
-    safeOptions.redirectHeaders = options.redirectHeaders ?? 'all';
-    safeOptions.redirectHopHeaders = validateType('redirectHopHeaders', options.redirectHopHeaders, 'boolean') ? options.redirectHopHeaders : false;
-    safeOptions.discardBody = validateType('discardBody', options.discardBody, 'boolean') ? options.discardBody : false;
-    // Strict fallback: block SSRF
-    safeOptions.permitReservedIps = reservedIpPolicy(options.permitReservedIps);
+    copyIdentityOptions(safeOptions, options);
+    copyLimitOptions(safeOptions, options);
+    copyRedirectOptions(safeOptions, options);
 
     return safeOptions as unknown as SecureUltraTonRequestOptions;
 }
+
+type SafeInput = InternalRequestOptions | ResolvedRequestOptions;
+
+/** `method`, `auth`, `signal` and `headers`, the ones that are left out when unset. */
+function copyIdentityOptions(safe: Record<string, unknown>, options: SafeInput): void {
+    if (validateType('method', options.method, 'string')) safe.method = options.method;
+    if (validateType('auth', options.auth, 'string')) safe.auth = options.auth;
+    if (options.signal !== undefined) safe.signal = signalOption(options.signal);
+    if (validateType('headers', options.headers, 'object')) safe.headers = headersOption(options.headers);
+}
+
+function signalOption(signal: unknown): AbortSignal {
+    // Anything else would only fail later, deep in the engine, with an unrelated message (or never abort).
+    if (!(signal instanceof AbortSignal)) {
+        const received = signal === null ? 'null' : typeof signal;
+        throw new TypeError(`UltraTon: Expected 'signal' to be an AbortSignal, received ${received}.`);
+    }
+    return signal;
+}
+
+function headersOption(headers: unknown): Record<string, string | string[]> {
+    assertPlainHeaders(headers);
+    return sanitizeHeaders(headers as Record<string, unknown>);
+}
+
+/** Body size, timeouts and redirects. Defaults when unset: 2MB body, 10s idle, 30s total, no redirects. 0 disables the two timeouts. */
+function copyLimitOptions(safe: Record<string, unknown>, options: SafeInput): void {
+    safe.decompress = validateType('decompress', options.decompress, 'boolean') ? options.decompress : true;
+    safe.maxBodySize = intOption('maxBodySize', options.maxBodySize, 2 * 1024 * 1024);
+    // No default: unset means no limit, as for a buffered body before this option existed.
+    if (options.maxRequestBodySize !== undefined) {
+        safe.maxRequestBodySize = intOption('maxRequestBodySize', options.maxRequestBodySize, 0, Number.MAX_SAFE_INTEGER);
+    }
+    safe.socketTimeoutMs = intOption('socketTimeoutMs', options.socketTimeoutMs, 10_000);
+    safe.timeoutMs = intOption('timeoutMs', options.timeoutMs, DEFAULT_TIMEOUT_MS);
+    safe.maxRedirects = intOption('maxRedirects', options.maxRedirects, 0, MAX_REDIRECTS_CEILING);
+}
+
+/** What a redirect carries, and the address policy. */
+function copyRedirectOptions(safe: Record<string, unknown>, options: SafeInput): void {
+    safe.redirectHeaders = redirectHeadersOption(options.redirectHeaders);
+    safe.redirectHopHeaders = validateType('redirectHopHeaders', options.redirectHopHeaders, 'boolean') ? options.redirectHopHeaders : false;
+    safe.discardBody = validateType('discardBody', options.discardBody, 'boolean') ? options.discardBody : false;
+    // Strict fallback: block SSRF
+    safe.permitReservedIps = reservedIpPolicy(options.permitReservedIps);
+}
+
+function redirectHeadersOption(value: unknown): RedirectHeaders {
+    if (value === undefined) return 'all';
+    if (value === 'all' || value === 'safe') return value;
+    throw new TypeError(`UltraTon: Expected 'redirectHeaders' to be 'all' or 'safe', received ${describeRedirectHeaders(value)}.`);
+}
+
+const describeRedirectHeaders = (value: unknown): string => value === null ? 'null' : typeof value === 'string' ? `'${value}'` : typeof value;
 
 /** The `timings` option of a request or a client: `undefined` when unset. @throws {TypeError} If it is not a boolean. */
 export function timingsOption(value: unknown): boolean | undefined {
@@ -785,17 +911,22 @@ function tlsMaterial(propName: string, value: unknown): TlsMaterial | undefined 
 function tlsOptions(value: unknown): TlsOptions {
     if (!validateType('tls', value, 'object')) return {};
     const raw = ownOptions(value as Record<string, unknown>);
+    assertTlsKeys(raw);
+    const tls: { ca?: TlsMaterial; cert?: TlsMaterial; key?: TlsMaterial } = {};
+    for (const key of TLS_OPTION_KEYS) {
+        const material = tlsMaterial(`tls.${key}`, raw[key]);
+        if (material === undefined) continue;
+        tls[key] = material;
+    }
+    return tls;
+}
+
+function assertTlsKeys(raw: Record<string, unknown>): void {
     for (const key of Object.keys(raw)) {
         if ((TLS_OPTION_KEYS as readonly string[]).includes(key)) continue;
         const hint = key === 'rejectUnauthorized' ? `${NO_VERIFY_OFF} tls: { ca }.` : ` Valid tls options: ${TLS_OPTION_KEYS.join(', ')}.`;
         throw new TypeError(`UltraTon: Unknown tls option '${key}'.${hint}`);
     }
-    const tls: { ca?: TlsMaterial; cert?: TlsMaterial; key?: TlsMaterial } = {};
-    for (const key of TLS_OPTION_KEYS) {
-        const material = tlsMaterial(`tls.${key}`, raw[key]);
-        if (material !== undefined) tls[key] = material;
-    }
-    return tls;
 }
 
 const PROXY_OPTION_KEYS = ['url', 'auth', 'ca', 'resolve', 'negotiate'];
@@ -808,64 +939,101 @@ const PROXY_OPTION_KEYS = ['url', 'auth', 'ca', 'resolve', 'negotiate'];
  */
 function proxyOption(value: unknown): ProxyConfig | undefined {
     if (value === undefined) return undefined;
-    let raw: Record<string, unknown>;
-    if (typeof value === 'string') {
-        raw = { url: value };
-    } else if (isPlainObject(value)) {
-        raw = ownOptions(value);
-        for (const key of Object.keys(raw)) {
-            if (!PROXY_OPTION_KEYS.includes(key)) {
-                throw new TypeError(`UltraTon: Unknown proxy option '${key}'. Valid proxy options: ${PROXY_OPTION_KEYS.join(', ')}.`);
-            }
-        }
-        validateType('proxy.url', raw.url ?? null, 'string');
-    } else {
+    const raw = proxyFields(value);
+    const url = proxyUrl(raw.url as string);
+    assertProxyResolve(url, raw.resolve);
+    const socks = isSocksUrl(url);
+    validateType('proxy.auth', raw.auth, 'string');
+    assertProxyAuthAndCa(socks, raw);
+    const ca = tlsMaterial('proxy.ca', raw.ca);
+    assertProxyNegotiate(socks, raw);
+    return Object.freeze({
+        ...present('negotiate', raw.negotiate as UltraTonProxyNegotiate | undefined),
+        url,
+        kind: socks ? 'socks5' : 'connect',
+        resolve: proxyResolve(url, raw.resolve),
+        ...present('auth', raw.auth as string | undefined),
+        ...present('ca', ca),
+    }) as ProxyConfig;
+}
+
+/** `{ [key]: value }`, or nothing when the value is `undefined`: for an optional field of an object that is frozen. */
+const present = (key: string, value: unknown): Record<string, unknown> => value === undefined ? {} : { [key]: value };
+
+/** The fields of `proxy` as an object: a URL string is `{ url }`. @throws {TypeError} On another type, an unknown field, or a `url` that is not a string. */
+function proxyFields(value: unknown): Record<string, unknown> {
+    if (typeof value === 'string') return { url: value };
+    if (!isPlainObject(value)) {
         throw new TypeError(`UltraTon: Expected 'proxy' to be a URL string or a plain object, received ${describeValue(value)}.`);
     }
-
-    const url = URL.canParse(raw.url as string) ? new URL(raw.url as string) : undefined;
-    if (!url || !PROXY_SCHEMES.includes(url.protocol) || url.hostname === '') {
-        throw new TypeError("UltraTon: Expected 'proxy' to be an http:, https:, socks5: or socks5h: URL, such as 'http://egress.corp:3128'.");
+    const raw = ownOptions(value);
+    for (const key of Object.keys(raw)) {
+        if (!PROXY_OPTION_KEYS.includes(key)) {
+            throw new TypeError(`UltraTon: Unknown proxy option '${key}'. Valid proxy options: ${PROXY_OPTION_KEYS.join(', ')}.`);
+        }
     }
+    validateType('proxy.url', raw.url ?? null, 'string');
+    return raw;
+}
+
+/** The proxy's URL: an http(s) or SOCKS5 origin, with no credentials, path, query or fragment. */
+function proxyUrl(text: string): URL {
+    const url = parseProxyUrl(text);
     if (url.username !== '' || url.password !== '') {
         throw new TypeError("UltraTon: 'proxy' cannot contain credentials; pass them as proxy: { url, auth }.");
     }
-    // A socks5: URL is not a special scheme, so its empty path stays '' where http's is '/'.
-    if ((url.pathname !== '/' && url.pathname !== '') || url.search !== '' || url.hash !== '' || (raw.url as string).includes('?') || (raw.url as string).includes('#')) {
+    if (hasProxyPath(url, text)) {
         throw new TypeError("UltraTon: 'proxy' must be an origin only (no path, query or fragment).");
     }
-    if (raw.resolve !== undefined && raw.resolve !== 'local' && raw.resolve !== 'proxy') {
-        const received = typeof raw.resolve === 'string' ? `'${raw.resolve}'` : describeValue(raw.resolve);
-        throw new TypeError(`UltraTon: Expected 'proxy.resolve' to be 'local' or 'proxy', received ${received}.`);
+    return url;
+}
+
+function parseProxyUrl(text: string): URL {
+    const url = URL.canParse(text) ? new URL(text) : undefined;
+    if (!url || !PROXY_SCHEMES.includes(url.protocol) || url.hostname === '') {
+        throw new TypeError("UltraTon: Expected 'proxy' to be an http:, https:, socks5: or socks5h: URL, such as 'http://egress.corp:3128'.");
     }
-    const socks = url.protocol === 'socks5:' || url.protocol === 'socks5h:';
+    return url;
+}
+
+// A socks5: URL is not a special scheme, so its empty path stays '' where http's is '/'.
+const hasProxyPath = (url: URL, text: string): boolean =>
+    !['/', ''].includes(url.pathname) || url.search !== '' || url.hash !== '' || text.includes('?') || text.includes('#');
+
+const isSocksUrl = (url: URL): boolean => url.protocol === 'socks5:' || url.protocol === 'socks5h:';
+
+/** @throws {TypeError} For a `resolve` that is not 'local' or 'proxy', and for 'local' on a socks5h: proxy. */
+function assertProxyResolve(url: URL, resolve: unknown): void {
+    if (resolve !== undefined && resolve !== 'local' && resolve !== 'proxy') {
+        throw new TypeError(`UltraTon: Expected 'proxy.resolve' to be 'local' or 'proxy', received ${describeResolve(resolve)}.`);
+    }
     // socks5h: is curl's spelling of "the proxy resolves the name", the same as resolve: 'proxy'.
-    if (url.protocol === 'socks5h:' && raw.resolve === 'local') {
+    if (url.protocol === 'socks5h:' && resolve === 'local') {
         throw new TypeError("UltraTon: A socks5h: proxy resolves names itself; use socks5: with resolve: 'local', or drop 'resolve'.");
     }
-    validateType('proxy.auth', raw.auth, 'string');
+}
+
+const describeResolve = (resolve: unknown): string => typeof resolve === 'string' ? `'${resolve}'` : describeValue(resolve);
+
+const proxyResolve = (url: URL, resolve: unknown): ProxyConfig['resolve'] =>
+    (url.protocol === 'socks5h:' ? 'proxy' : resolve ?? 'local') as ProxyConfig['resolve'];
+
+/** @throws {TypeError} For SOCKS5 credentials out of range, and for a `ca` on a SOCKS5 proxy, which has no TLS of its own. */
+function assertProxyAuthAndCa(socks: boolean, raw: Record<string, unknown>): void {
     if (socks && raw.auth !== undefined) assertSocksAuth(raw.auth as string);
     if (socks && raw.ca !== undefined) {
         throw new TypeError("UltraTon: 'proxy.ca' only applies to an https: proxy; a SOCKS5 proxy has no TLS of its own.");
     }
-    const ca = tlsMaterial('proxy.ca', raw.ca);
-    if (raw.negotiate !== undefined && typeof raw.negotiate !== 'function') {
+}
+
+/** @throws {TypeError} For a `negotiate` that is not a function, on a SOCKS5 proxy, or next to `auth`. */
+function assertProxyNegotiate(socks: boolean, raw: Record<string, unknown>): void {
+    if (raw.negotiate === undefined) return;
+    if (typeof raw.negotiate !== 'function') {
         throw new TypeError(`UltraTon: Expected 'proxy.negotiate' to be a function, received ${describeValue(raw.negotiate)}.`);
     }
-    if (raw.negotiate !== undefined && socks) {
-        throw new TypeError("UltraTon: 'proxy.negotiate' only applies to an http: or https: proxy.");
-    }
-    if (raw.negotiate !== undefined && raw.auth !== undefined) {
-        throw new TypeError("UltraTon: 'proxy.negotiate' cannot be combined with 'proxy.auth'.");
-    }
-    return Object.freeze({
-        ...(raw.negotiate !== undefined ? { negotiate: raw.negotiate as UltraTonProxyNegotiate } : {}),
-        url,
-        kind: socks ? 'socks5' : 'connect',
-        resolve: (url.protocol === 'socks5h:' ? 'proxy' : raw.resolve ?? 'local') as ProxyConfig['resolve'],
-        ...(raw.auth !== undefined ? { auth: raw.auth as string } : {}),
-        ...(ca !== undefined ? { ca } : {}),
-    });
+    if (socks) throw new TypeError("UltraTon: 'proxy.negotiate' only applies to an http: or https: proxy.");
+    if (raw.auth !== undefined) throw new TypeError("UltraTon: 'proxy.negotiate' cannot be combined with 'proxy.auth'.");
 }
 
 const PROXY_SCHEMES = ['http:', 'https:', 'socks5:', 'socks5h:'];
@@ -892,17 +1060,24 @@ export function resolveSecureAgentOptions(options: unknown): ResolvedSecureAgent
     if (options === undefined) options = {};
     if (!isPlainObject(options)) throw new TypeError('UltraTon: Secure agent options must be a plain object.');
     const raw = ownOptions(options);
+    assertSecureAgentKeys(raw);
+    return {
+        permitReservedIps: reservedIpPolicy(raw.permitReservedIps),
+        tls: tlsOptions(raw.tls),
+        allowPlainHttp: flagOption('allowPlainHttp', raw.allowPlainHttp),
+    };
+}
+
+function assertSecureAgentKeys(raw: Record<string, unknown>): void {
     for (const key of Object.keys(raw)) {
         if (SECURE_AGENT_OPTION_KEYS.includes(key)) continue;
         const hint = SECURE_AGENT_HINTS.get(key) ?? ` Valid options: ${SECURE_AGENT_OPTION_KEYS.join(', ')}.`;
         throw new TypeError(`UltraTon: Unknown option '${key}'.${hint}`);
     }
-    return {
-        permitReservedIps: reservedIpPolicy(raw.permitReservedIps),
-        tls: tlsOptions(raw.tls),
-        allowPlainHttp: validateType('allowPlainHttp', raw.allowPlainHttp, 'boolean') && raw.allowPlainHttp === true,
-    };
 }
+
+/** A boolean option that is off unless it is `true`. @throws {TypeError} If it is set but not a boolean. */
+const flagOption = (name: string, value: unknown): boolean => validateType(name, value, 'boolean') && value === true;
 
 /**
  * SOCKS5 username/password authentication (RFC 1929) carries each part as 1 to 255 bytes after a length byte.
@@ -932,16 +1107,45 @@ function assertSocksAuth(auth: string): void {
  */
 export function resolveClientOptions(options: unknown, defaultUserAgent: string): ResolvedClientOptions {
     if (options === undefined) options = {};
-    if (typeof options !== 'object' || options === null || Array.isArray(options)) {
-        throw new TypeError('UltraTon: Client options must be an object.');
+    if (!isOptionsBag(options)) throw new TypeError('UltraTon: Client options must be an object.');
+    const raw = ownOptions(options);
+    assertClientKeys(raw);
+
+    const { fn, safe } = safeClientDefaults(raw);
+    const { headers, headersFn } = clientHeaders(raw, fn, safe, defaultUserAgent);
+    const http2 = flagOption('http2', raw.http2);
+    const tls = tlsOptions(raw.tls);
+    const proxy = proxyOption(raw.proxy);
+    const maxConcurrency = maxConcurrencyOption(raw.maxConcurrency);
+    const allowPlainHttp = flagOption('allowPlainHttp', raw.allowPlainHttp);
+    // Plain http never goes through the proxy: allowed to any host, it would be a way around it.
+    if (allowPlainHttp && proxy) {
+        throw new TypeError("UltraTon: 'allowPlainHttp' cannot be combined with 'proxy': plain http requests do not go through the proxy.");
     }
-    const raw = ownOptions(options as Record<string, unknown>);
+
+    const baseUrl = baseUrlOption(raw.baseUrl, allowPlainHttp);
+
+    return {
+        baseUrl,
+        http2,
+        tls,
+        proxy,
+        maxConcurrency,
+        allowPlainHttp,
+        defaults: clientDefaults(raw, safe, headers, headersFn),
+    };
+}
+
+function assertClientKeys(raw: Record<string, unknown>): void {
     for (const key of Object.keys(raw)) {
         if (CLIENT_KEYS.has(key)) continue;
         const hint = CLIENT_OPTION_HINTS.get(key) ?? ` Valid options: ${CLIENT_OPTION_KEYS.join(', ')}.`;
         throw new TypeError(`UltraTon: Unknown option '${key}'.${hint}`);
     }
+}
 
+/** The client's request defaults through the request firewall. A `headers` function is not one of them (`fn`): it is checked per call. */
+function safeClientDefaults(raw: Record<string, unknown>): { fn: HeadersFunction | undefined; safe: SecureUltraTonRequestOptions } {
     const fn = typeof raw.headers === 'function' ? raw.headers as HeadersFunction : undefined;
     const safe = buildSafeRequestOptions({
         headers: (fn ? undefined : raw.headers) as InternalRequestOptions['headers'],
@@ -955,68 +1159,66 @@ export function resolveClientOptions(options: unknown, defaultUserAgent: string)
         permitReservedIps: raw.permitReservedIps as ReservedIpPolicy | undefined,
         decompress: raw.decompress as boolean | undefined,
     });
+    return { fn, safe };
+}
 
+/** The static default headers, with the user agent, and the function that computes them per call when `headers` is one. */
+function clientHeaders(raw: Record<string, unknown>, fn: HeadersFunction | undefined, safe: SecureUltraTonRequestOptions, defaultUserAgent: string) {
     // sanitizeHeaders never keeps an undefined value.
     const headers = { ...safe.headers } as Record<string, string | string[]>;
-    validateType('userAgent', raw.userAgent, 'string');
-    if (Object.hasOwn(headers, 'user-agent')) {
-        if (raw.userAgent !== undefined) throw new TypeError(USER_AGENT_TWICE);
-    } else {
-        Object.assign(headers, sanitizeHeaders({ 'user-agent': raw.userAgent ?? defaultUserAgent }));
-    }
-    const userAgentSet = raw.userAgent !== undefined;
-    const headersFn = fn && ((context: UltraTonHeadersContext) => {
+    addDefaultUserAgent(headers, raw.userAgent, defaultUserAgent);
+    return { headers, headersFn: fn && computedHeaders(fn, headers, raw.userAgent !== undefined) };
+}
+
+/** Sends `userAgent` (or the library's) as `user-agent` unless a header sets one. @throws {TypeError} If both a header and `userAgent` do. */
+function addDefaultUserAgent(headers: Record<string, string | string[]>, userAgent: unknown, defaultUserAgent: string): void {
+    validateType('userAgent', userAgent, 'string');
+    const headerSet = Object.hasOwn(headers, 'user-agent');
+    if (headerSet && userAgent !== undefined) throw new TypeError(USER_AGENT_TWICE);
+    if (!headerSet) Object.assign(headers, sanitizeHeaders({ 'user-agent': userAgent ?? defaultUserAgent }));
+}
+
+function computedHeaders(fn: HeadersFunction, headers: Record<string, string | string[]>, userAgentSet: boolean) {
+    return (context: UltraTonHeadersContext) => {
         const own = evaluateHeaders(fn, context);
         if (Object.hasOwn(own, 'user-agent') && userAgentSet) throw new TypeError(USER_AGENT_TWICE);
         return { ...headers, ...own };
-    });
+    };
+}
 
-    const http2 = validateType('http2', raw.http2, 'boolean') && raw.http2 === true;
-    const tls = tlsOptions(raw.tls);
-    const proxy = proxyOption(raw.proxy);
-    const maxConcurrency = raw.maxConcurrency === undefined ? undefined : intOption('maxConcurrency', raw.maxConcurrency, 0, INT32_MAX, 1);
-    const allowPlainHttp = validateType('allowPlainHttp', raw.allowPlainHttp, 'boolean') && raw.allowPlainHttp === true;
-    // Plain http never goes through the proxy: allowed to any host, it would be a way around it.
-    if (allowPlainHttp && proxy) {
-        throw new TypeError("UltraTon: 'allowPlainHttp' cannot be combined with 'proxy': plain http requests do not go through the proxy.");
+const maxConcurrencyOption = (value: unknown): number | undefined =>
+    value === undefined ? undefined : intOption('maxConcurrency', value, 0, INT32_MAX, 1);
+
+function baseUrlOption(value: unknown, allowPlainHttp: boolean): URL | undefined {
+    if (!validateType('baseUrl', value, 'string')) return undefined;
+    const baseUrl = parseSafeUrl(value as string, undefined, allowPlainHttp);
+    if (baseUrl.search !== '' || baseUrl.hash !== '') {
+        throw new TypeError("UltraTon: 'baseUrl' cannot contain a query string or fragment.");
     }
+    // An empty '?' or '#' parses to '' but stays in href: clear both so href is exactly origin + path.
+    baseUrl.search = '';
+    baseUrl.hash = '';
+    // With the trailing slash, href is a prefix only of URLs inside the base path ('/v1/' never matches '/v1-admin').
+    if (!baseUrl.pathname.endsWith('/')) baseUrl.pathname += '/';
+    return baseUrl;
+}
 
-    let baseUrl: URL | undefined;
-    if (validateType('baseUrl', raw.baseUrl, 'string')) {
-        baseUrl = parseSafeUrl(raw.baseUrl as string, undefined, allowPlainHttp);
-        if (baseUrl.search !== '' || baseUrl.hash !== '') {
-            throw new TypeError("UltraTon: 'baseUrl' cannot contain a query string or fragment.");
-        }
-        // An empty '?' or '#' parses to '' but stays in href: clear both so href is exactly origin + path.
-        baseUrl.search = '';
-        baseUrl.hash = '';
-        // With the trailing slash, href is a prefix only of URLs inside the base path ('/v1/' never matches '/v1-admin').
-        if (!baseUrl.pathname.endsWith('/')) baseUrl.pathname += '/';
-    }
-
+function clientDefaults(raw: Record<string, unknown>, safe: SecureUltraTonRequestOptions, headers: Record<string, string | string[]>, headersFn: ClientDefaults['headersFn']): ClientDefaults {
     return {
-        baseUrl,
-        http2,
-        tls,
-        proxy,
-        maxConcurrency,
-        allowPlainHttp,
-        defaults: {
-            headers,
-            headersFn,
-            // Validated above (type and range). Kept as given, so `undefined` still means "use the request's own default".
-            timeoutMs: raw.timeoutMs as number | undefined,
-            socketTimeoutMs: raw.socketTimeoutMs as number | undefined,
-            maxBodySize: raw.maxBodySize as number | undefined,
-            maxRequestBodySize: raw.maxRequestBodySize as number | undefined,
-            maxRedirects: raw.maxRedirects as number | undefined,
-            redirectHeaders: raw.redirectHeaders as RedirectHeaders | undefined,
-            redirectHopHeaders: raw.redirectHopHeaders as boolean | undefined,
-            permitReservedIps: raw.permitReservedIps === undefined ? undefined : safe.permitReservedIps,
-            decompress: raw.decompress as boolean | undefined,
-            retry: retryOption(raw.retry),
-            timings: timingsOption(raw.timings),
-        },
+        headers,
+        headersFn,
+        // Validated above (type and range). Kept as given, so `undefined` still means "use the request's own default".
+        timeoutMs: raw.timeoutMs as number | undefined,
+        socketTimeoutMs: raw.socketTimeoutMs as number | undefined,
+        maxBodySize: raw.maxBodySize as number | undefined,
+        maxRequestBodySize: raw.maxRequestBodySize as number | undefined,
+        maxRedirects: raw.maxRedirects as number | undefined,
+        redirectHeaders: raw.redirectHeaders as RedirectHeaders | undefined,
+        redirectHopHeaders: raw.redirectHopHeaders as boolean | undefined,
+        permitReservedIps: raw.permitReservedIps === undefined ? undefined : safe.permitReservedIps,
+        decompress: raw.decompress as boolean | undefined,
+        retry: retryOption(raw.retry),
+        timings: timingsOption(raw.timings),
     };
 }
 
@@ -1103,45 +1305,73 @@ function composeHeaders(base: unknown, extra: unknown): HeadersFunction {
 export function mergeClientOptions(base: UltraTonClientOptions, extra: unknown): UltraTonClientOptions {
     const own = ownOptions(extra as object) as Record<string, unknown>;
     const merged: Record<string, unknown> = { ...base };
-    const isHeaders = (value: unknown) => isPlainObject(value) || typeof value === 'function';
     for (const key of Object.keys(own)) {
+        // What `extra` sets wins; an `undefined` value sets nothing.
         const value = own[key];
         if (value === undefined) continue;
-        if (key === 'headers' && isPlainObject(value) && isPlainObject(merged.headers)) {
-            merged.headers = mergeHeaders(lowercaseKeys(merged.headers), value);
-        } else if (key === 'headers' && isHeaders(value) && isHeaders(merged.headers)) {
-            merged.headers = composeHeaders(merged.headers, value);
-        } else if (key === 'retry' && isPlainObject(value) && isPlainObject(merged.retry)) {
-            merged.retry = { ...merged.retry, ...value };
-        } else {
-            merged[key] = value;
-        }
+        merged[key] = mergedValue(merged, key, value);
     }
-    if (own.userAgent !== undefined && isPlainObject(merged.headers)) {
-        // A copy: without an extra `headers` this is still the base's own object, which must stay as it was.
-        const headers: Record<string, unknown> = { ...merged.headers };
-        for (const name of Object.keys(headers)) if (name.toLowerCase() === 'user-agent') delete headers[name];
-        merged.headers = headers;
-    }
-    if (isPlainObject(own.headers) && Object.keys(own.headers).some(name => name.toLowerCase() === 'user-agent')) delete merged.userAgent;
-    // With a `headers` function, whether it sets a user agent is only known per call, so the same rule applies there.
-    if (typeof merged.headers === 'function') {
-        const fn = merged.headers as HeadersFunction;
-        if (own.userAgent !== undefined) {
-            // extra's `userAgent` replaces a `user-agent` the function returns.
-            merged.headers = mapHeaders(fn, headers => {
-                const rest: Record<string, unknown> = Object.create(null);
-                for (const name of Object.keys(headers)) if (name.toLowerCase() !== 'user-agent') rest[name] = headers[name];
-                return rest;
-            });
-        } else if (typeof own.headers === 'function' && merged.userAgent !== undefined) {
-            // base's `userAgent` becomes the function's lowest default, so a `user-agent` from extra's function replaces it.
-            const userAgent = merged.userAgent;
-            delete merged.userAgent;
-            merged.headers = mapHeaders(fn, headers => mergeHeaders({ 'user-agent': userAgent as string }, headers));
-        }
-    }
+    applyUserAgent(merged, own);
     return merged as UltraTonClientOptions;
+}
+
+const isHeaders = (value: unknown): boolean => isPlainObject(value) || typeof value === 'function';
+
+/** The value of one option of the merged client: headers and `retry` merge, the rest is replaced. */
+function mergedValue(merged: Record<string, unknown>, key: string, value: unknown): unknown {
+    if (key === 'headers') return mergedHeaders(merged.headers, value);
+    if (key === 'retry' && isPlainObject(value) && isPlainObject(merged.retry)) return { ...merged.retry, ...value };
+    return value;
+}
+
+function mergedHeaders(current: unknown, value: unknown): unknown {
+    if (isPlainObject(value) && isPlainObject(current)) return mergeHeaders(lowercaseKeys(current), value);
+    if (isHeaders(value) && isHeaders(current)) return composeHeaders(current, value);
+    return value;
+}
+
+const isUserAgentName = (name: string): boolean => name.toLowerCase() === 'user-agent';
+
+/** A copy of the headers without a `user-agent`. */
+function dropUserAgent(headers: Record<string, unknown>): Record<string, unknown> {
+    const rest: Record<string, unknown> = { ...headers };
+    for (const name of Object.keys(rest)) {
+        if (!isUserAgentName(name)) continue;
+        delete rest[name];
+    }
+    return rest;
+}
+
+/** The headers a function returned, on a null-prototype object, without a `user-agent`. */
+function withoutUserAgent(headers: Record<string, unknown>): Record<string, unknown> {
+    const rest: Record<string, unknown> = Object.create(null);
+    for (const name of Object.keys(headers)) {
+        if (isUserAgentName(name)) continue;
+        rest[name] = headers[name];
+    }
+    return rest;
+}
+
+/** A `userAgent` or `user-agent` header in `extra` replaces whichever of the two `base` had. */
+function applyUserAgent(merged: Record<string, unknown>, own: Record<string, unknown>): void {
+    // A copy: without an extra `headers` this is still the base's own object, which must stay as it was.
+    if (own.userAgent !== undefined && isPlainObject(merged.headers)) merged.headers = dropUserAgent(merged.headers);
+    if (isPlainObject(own.headers) && Object.keys(own.headers).some(isUserAgentName)) delete merged.userAgent;
+    // With a `headers` function, whether it sets a user agent is only known per call, so the same rule applies there.
+    if (typeof merged.headers === 'function') applyUserAgentToFunction(merged, own);
+}
+
+function applyUserAgentToFunction(merged: Record<string, unknown>, own: Record<string, unknown>): void {
+    const fn = merged.headers as HeadersFunction;
+    if (own.userAgent !== undefined) {
+        // extra's `userAgent` replaces a `user-agent` the function returns.
+        merged.headers = mapHeaders(fn, withoutUserAgent);
+    } else if (typeof own.headers === 'function' && merged.userAgent !== undefined) {
+        // base's `userAgent` becomes the function's lowest default, so a `user-agent` from extra's function replaces it.
+        const userAgent = merged.userAgent;
+        delete merged.userAgent;
+        merged.headers = mapHeaders(fn, headers => mergeHeaders({ 'user-agent': userAgent as string }, headers));
+    }
 }
 
 /**
@@ -1149,23 +1379,28 @@ export function mergeClientOptions(base: UltraTonClientOptions, extra: unknown):
  * `acceptEncoding`, an `accept-encoding` header is added last unless either side sets one (a request's `null` counts).
  */
 function mergeHeaders(defaults: ClientDefaults['headers'], own: unknown, acceptEncoding?: string): ResolvedRequestOptions['headers'] {
-    const addEncoding = acceptEncoding !== undefined && defaults['accept-encoding'] === undefined;
+    const addEncoding = wantsEncoding(defaults, acceptEncoding);
     if (own === undefined) return addEncoding ? { ...defaults, 'accept-encoding': acceptEncoding } : { ...defaults };
     // Not a plain object (a Headers or Map included, whose entries Object.keys cannot see): leave it for
     // buildSafeRequestOptions to reject with the usual message instead of merging it as if it were empty.
     if (!isPlainObject(own)) return own as ResolvedRequestOptions['headers'];
-    const map = own as Record<string, unknown>;
     // No prototype: a '__proto__' key from the caller stays a plain key (which sanitizeHeaders then drops).
     const merged: Record<string, unknown> = Object.assign(Object.create(null), defaults);
-    let ownEncoding = false;
-    for (const key of Object.keys(map)) {
-        if (map[key] === undefined) continue;
-        // Default keys are lowercase; the request's own key keeps its case so error messages name it as written.
-        const lower = key.toLowerCase();
-        if (lower === 'accept-encoding') ownEncoding = true;
-        delete merged[lower];
-        merged[key] = map[key];
-    }
-    if (addEncoding && !ownEncoding) merged['accept-encoding'] = acceptEncoding;
+    overlayHeaders(merged, own);
+    if (addEncoding && !setsHeader(own, 'accept-encoding')) merged['accept-encoding'] = acceptEncoding;
     return merged as ResolvedRequestOptions['headers'];
+}
+
+/** Whether `accept-encoding` is to be added: one is given, and the defaults set none. */
+const wantsEncoding = (defaults: ClientDefaults['headers'], acceptEncoding: string | undefined): boolean =>
+    acceptEncoding !== undefined && defaults['accept-encoding'] === undefined;
+
+/** Puts the request's headers over the merged ones; a header set to `undefined` keeps the default. */
+function overlayHeaders(merged: Record<string, unknown>, own: Record<string, unknown>): void {
+    for (const key of Object.keys(own)) {
+        if (own[key] === undefined) continue;
+        // Default keys are lowercase; the request's own key keeps its case so error messages name it as written.
+        delete merged[key.toLowerCase()];
+        merged[key] = own[key];
+    }
 }
