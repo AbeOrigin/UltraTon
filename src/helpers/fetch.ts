@@ -78,8 +78,14 @@ class UltraTonFetchResponse extends Response {
         // A tee's branches outlive the stream dropped watches, so a cloned Response is no longer abandoned by GC.
         if (this.body) dropped.unregister(this.body);
         const copy = super.clone();
-        return new UltraTonFetchResponse(copy.body, { status: this.status, statusText: this.statusText, headers: this.headers }, this.url, this.redirected);
+        const clone = new UltraTonFetchResponse(copy.body, { status: this.status, statusText: this.statusText, headers: this.headers }, this.url, this.redirected);
+        // Node 22's undici cancels a Response's stream when that Response is collected: `copy` must live as long as
+        // the stream it gave the clone, or the clone's body is cancelled behind its back.
+        clone.#teeSource = copy;
+        return clone;
     }
+
+    #teeSource: Response | undefined;
 }
 
 /** Gives a body up without letting its own error (the connection may have dropped) replace the one being reported. */
