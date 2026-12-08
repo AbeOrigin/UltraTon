@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.14.0] - 2026-12-08
+
+A security release: an independent attacker-style review (27 findings, three rounds) and the code-health refactor behind it. No option or API is added or removed; a few inputs that used to pass are now refused because they were holes (see **Changed behaviour**).
+
+### Security
+
+- **Header values and names are checked on both engines and for every source** (request, client defaults, `userAgent`, a `headers` function, `extend()`, `websocket()`): a value outside tab, visible ASCII and U+0080-U+00FF is refused (HTTP/2 would send the low byte of a character such as U+960D as CR LF), a `host` header is refused (on HTTP/1 it reached another virtual host of an allowed address), a name must be an RFC 9110 token as written and set once in any case.
+- **TLS trust cannot be changed from outside the client.** Every option object handed to Node's `tls`, `net` and `http2` connect holds `ca`, `secureContext`, `path`, `socketPath` and the other trust and destination keys as its own, so a polluted `Object.prototype` adds no CA and sends no socket to a local pipe; `NODE_TLS_REJECT_UNAUTHORIZED=0` set at runtime does not turn verification off. `createSecureAgents()` ignores a third-party library's request-level `ca`, `secureContext`, `pfx`, `secureProtocol`, `ciphers` and `minVersion`.
+- **Loopback names are refused when the proxy resolves them** (`resolve: 'proxy'`, `socks5h:`): `localhost`, its trailing-dot forms and the hosts-file names, unless `permitReservedIps` allows them. NAT64 and SIIT address forms are judged by the IPv4 they embed; `explain()` now covers `http:` URLs.
+- **`baseUrl` escape forms**: `%uXXXX` escapes and Windows best-fit slashes (`⁄` `∖` `¥` `₩` `´`) are judged like the ASCII ones.
+- **Memory and hangs**: small body chunks and frames are coalesced (a server sending 1-byte chunks no longer costs 60 times its bytes in the buffered path); a body's size comes from its bytes, never from a `length` property; a stream of 1xx heads cannot keep a request alive past twice `socketTimeoutMs`; a bare 1xx or an unasked 101 is a network error and its socket is never pooled; an unfinished upload is stopped once the response is complete; a dropped `fetch` body is freed, and a clone keeps the body it watches alive.
+- **Redirects and pagination**: headers a `headers` function returned are dropped on a hop to another origin; `paginate` judges the scope before it yields a page.
+- Error messages escape what a server or a caller put in them; proxy configuration is read from null-prototype objects; the HTTP/1 parser is pinned strict; WebSocket bytes after a close are dropped.
+
+### Changed behaviour
+
+- A header with a character above U+00FF, a control character, a non-token name, a name repeated in different cases, or a `host` header now throws a `TypeError` before connecting (on HTTP/1 `host` was already ignored by some paths; now it is refused everywhere). Remove them or send them in the URL.
+
+### Internal
+
+- Every function of the engines, the client, the proxy tunnel, the parsers and WebSocket is within complexity 6 and nesting 1 (`npm run health:gate`), with characterization tests first and `npm run perf:compare` cases to show no cost.
+
 ## [2.13.0] - 2026-12-04
 
 Corporate proxies that take no password: the ones that answer `407` and ask for a Windows sign-in (NTLM, or Negotiate with Kerberos). Opt-in, a new option and a new error property; no default moved.
