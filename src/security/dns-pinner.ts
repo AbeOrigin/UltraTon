@@ -52,8 +52,16 @@ export function isReservedIp(ip: string): boolean {
     const family = isIP(ip);
     if (family === 0) return false;
     if (family === 4) return reservedIps.check(ip, 'ipv4');
-    return reservedIps.check(ip, 'ipv6') || tunnelledIpv4s(ip).some(v4 => reservedIps.check(v4, 'ipv4'));
+    const groups = ipv6Groups(ip);
+    if (groups === undefined) return true; // fail closed: isIP took it, so this is a parser gap, never a public address
+    return reservedIps.check(canonicalIpv6(groups), 'ipv6') || tunnelledIpv4s(ip).some(v4 => reservedIps.check(v4, 'ipv4'));
 }
+
+/**
+ * The groups as `BlockList` reads them reliably: `BlockList.check` answers false for any text past 45 characters (the
+ * inet_pton limit), which a legal spelling reaches with leading zeros, a dotted tail and a zone (`%eth0`).
+ */
+const canonicalIpv6 = (groups: number[]): string => groups.map(group => group.toString(16)).join(':');
 
 /**
  * The IPv4 addresses a 6to4 or Teredo address carries, which a host with a tunnel interface (or a relay) delivers to.
@@ -83,7 +91,9 @@ export function isLoopbackIp(ip: string): boolean {
     const family = isIP(ip);
     if (family === 0) return false;
 
-    return loopbackIps.check(ip, family === 4 ? 'ipv4' : 'ipv6');
+    if (family === 4) return loopbackIps.check(ip, 'ipv4');
+    const groups = ipv6Groups(ip);
+    return groups !== undefined && loopbackIps.check(canonicalIpv6(groups), 'ipv6');
 }
 
 /**
@@ -236,7 +246,7 @@ function coveredByAllowlist(ip: string, { ipv4, ipv6 }: CompiledAllowlist): bool
     const groups = ipv6Groups(ip);
     if (groups === undefined) return false;
     const embedded = embeddedIpv4(groups);
-    return embedded === undefined ? ipv6.check(ip, 'ipv6') : ipv4.check(embedded, 'ipv4');
+    return embedded === undefined ? ipv6.check(canonicalIpv6(groups), 'ipv6') : ipv4.check(embedded, 'ipv4');
 }
 
 /** Whether the allowlist names `ip` (an address or a CIDR) or the `hostname` that was asked for (exact, no wildcards). */

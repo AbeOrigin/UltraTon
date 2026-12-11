@@ -92,7 +92,9 @@ describe('DNS Pinner Security Validation (Dual-Stack SSRF Mitigation)', () => {
             '192.0.0.1', '192.0.2.1', 'fec0::1', 'ff02::1', '2001:db8::1',
             '100.64.0.1', '172.31.255.255', '192.88.99.1', '3fff::1', '3fff:fff:ffff::1',
             '64:ff9b::a00:5', '64:ff9b::7f00:1', '64:ff9b::a9fe:a9fe', '64:ff9b::10.0.0.5',
-            '64:ff9b:0:0:0:0:a00:5', '64:ff9b::', '64:ff9b:1::1'
+            '64:ff9b:0:0:0:0:a00:5', '64:ff9b::', '64:ff9b:1::1',
+            // Past 45 characters, where node's BlockList answers false for any text (leading zeros, dotted tail, zone).
+            '0064:ff9b:001:D710:8FBA:d61b:169.254.169.254%eth0', 'fe80:0000:0000:0000:0000:0000:1.2.3.4%eth0'
         ];
         const publicIps = [
             '8.8.8.8', '172.32.0.1', '100.128.0.1', '::ffff:8.8.8.8',
@@ -140,6 +142,9 @@ describe('Reserved-IP policy (allowlist form of permitReservedIps)', () => {
         assert.doesNotThrow(() => assertAllowedIp('10.1.2.3', ['10.1.2.3']));
         assert.throws(() => assertAllowedIp('10.1.2.4', ['10.1.2.3']), SecureHttpError);
         assert.doesNotThrow(() => assertAllowedIp('::1', ['::1']));
+        // Spellings past 45 characters, which node's BlockList refuses as text: judged by their parsed groups.
+        assert.doesNotThrow(() => assertAllowedIp('fd00:0000:0000:0000:0000:0000:1.2.3.4%eth0', ['fd00::/8']));
+        assert.equal(isLoopbackIp('0000:0000:0000:0000:0000:0000:0000:0001%eth0'), true);
     });
 
     it('a hostname entry permits a reserved IP only for that exact hostname', () => {

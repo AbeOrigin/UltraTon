@@ -200,8 +200,13 @@ describe('fuzz: proxy handshakes against a hostile proxy', () => {
                 assert.equal(steps, input.texts.length - 1, context);
                 return;
             }
-            // A tunnel needs a 2xx with complete headers as some answer's last bytes (the script restarts on a reconnect).
-            if (result.opened) assert.ok(input.texts.some(text => /^HTTP\/1\.1 200 OK\r\n(?:[^\r]*\r\n)*\r\n$/.test(text)), `${context}: tunnel opened`);
+            // A tunnel needs a 2xx with complete headers ending a write of some answer (the script restarts on a
+            // reconnect): bytes after them in a later write are tunnel traffic, as in the test above.
+            const opens = (text: string, chunks: Buffer[]) => {
+                const end = text.indexOf('\r\n\r\n');
+                return end !== -1 && /^HTTP\/1\.1 200 OK\r\n(?:[^\r]*\r\n)*\r\n$/.test(text.slice(0, end + 4)) && !extraInSameWrite(chunks, end + 3);
+            };
+            if (result.opened) assert.ok(input.texts.some((text, i) => opens(text, input.answers[i].chunks)), `${context}: tunnel opened`);
             if (result.opened) return;
             const e = result.error;
             const clean = e?.code === 'ERR_ULTRATON_PROXY' || e?.code === 'ERR_ULTRATON_PROXY_AUTH' || e?.code === 'ECONNRESET' || e?.name === 'TimeoutError' || e?.name === 'AbortError';
