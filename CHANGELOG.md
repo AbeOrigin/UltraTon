@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.14.1] - 2026-12-10
+
+A security patch, found by the nightly fuzz. No option or API changes.
+
+### Security
+
+- **Long IPv6 spellings are judged by their address, not their text.** Node's `BlockList` answers "not listed" for any IPv6 text past 45 characters, which a legal spelling reaches with leading zeros, a dotted IPv4 tail and a zone (`0064:ff9b:001:…:169.254.169.254%eth0`), so such a reserved address passed `isReservedIp` as public. The reserved-address check, the loopback check and the allowlist now use the canonical form of the parsed address; an IPv6 that cannot be parsed is treated as reserved.
+
 ## [2.14.0] - 2026-12-08
 
 A security release: an independent attacker-style review (27 findings, three rounds) and the code-health refactor behind it. No option or API is added or removed; a few inputs that used to pass are now refused because they were holes (see **Changed behaviour**).
